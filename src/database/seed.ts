@@ -5,6 +5,8 @@ import { Package } from './models/Package';
 import { Inquiry } from './models/Inquiry';
 import { Guest } from './models/Guest';
 import { Reservation } from './models/Reservation';
+import { User } from './models/User';
+import bcrypt from 'bcryptjs';
 
 export async function runSeed() {
   try {
@@ -12,15 +14,42 @@ export async function runSeed() {
     await sequelize.authenticate();
     await sequelize.sync({ alter: true });
 
-    // 1. Properties
+    // 0. SuperAdmin & Default Users
+    const userCount = await User.count();
+    if (userCount === 0) {
+      console.log('📌 Insertando usuarios iniciales (SuperAdmin)...');
+      const salt = await bcrypt.genSalt(10);
+      const superAdminPassHash = await bcrypt.hash('Horizonte.2026', salt);
+      const adminPassHash = await bcrypt.hash('admin123', salt);
+
+      await User.bulkCreate([
+        {
+          name: 'Jeison Molina (SuperAdmin)',
+          email: 'jm6120346@gmail.com',
+          passwordHash: superAdminPassHash,
+          role: 'SUPERADMIN',
+          isActive: true,
+        },
+        {
+          name: 'Administrador Guamal',
+          email: 'admin@guamal.com',
+          passwordHash: adminPassHash,
+          role: 'ADMINISTRADOR',
+          isActive: true,
+        }
+      ]);
+      console.log('✅ SuperAdmin creado: jm6120346@gmail.com / Horizonte.2026');
+    }
+
+    // 1. Properties (Colección Completa de 6 Cabañas y Refugios)
     const propertyCount = await Property.count();
-    if (propertyCount === 0) {
-      console.log('📌 Insertando cabañas iniciales...');
-      await Property.bulkCreate([
+    if (propertyCount < 6) {
+      console.log('📌 Sembrando colección completa de 6 cabañas en Villa MCJ...');
+      const propertiesData = [
         {
           id: '11111111-1111-1111-1111-111111111111',
           name: 'Casa Ceiba',
-          description: 'Hermosa cabaña prefabricada con vista al jardín, terraza privada con hamacas, aire acondicionado y cocina dotada.',
+          description: 'Orientada estratégicamente para capturar las corrientes de aire fresco de la cordillera. Terraza privada con hamacas dobles frente al solárium y piscina.',
           capacity: 4,
           bedrooms: 2,
           bathrooms: 1,
@@ -31,27 +60,64 @@ export async function runSeed() {
         {
           id: '22222222-2222-2222-2222-222222222222',
           name: 'Casa Samán',
-          description: 'Espaciosa y fresca, perfecta para familias o grupos de amigos en busca de descanso profundo y confort.',
+          description: 'Diseñada con ventilación bioclimática cruzada, sala abierta con vista al jardín autóctono y comedor exterior cubierto. Ideal para descanso profundo.',
           capacity: 5,
           bedrooms: 2,
           bathrooms: 1,
           pricePerNight: 200000,
-          imageUrl: 'https://images.unsplash.com/photo-1522708323590-d24dbb6b0267?q=80&w=800&auto=format&fit=crop',
+          imageUrl: 'https://images.unsplash.com/photo-1522708323590-d24dbb6b0267?q=80&w=1400&auto=format&fit=crop',
           status: 'ACTIVA',
         },
         {
           id: '33333333-3333-3333-3333-333333333333',
           name: 'Casa Moriche',
-          description: 'La cabaña más amplia del mini barrio, con tres habitaciones, dos baños y zona BBQ privada.',
+          description: 'Nuestra cabaña insignia de mayor capacidad. Cuenta con su propio kiosco BBQ para asados privados a la leña, 3 habitaciones independientes y terraza mirador.',
           capacity: 6,
           bedrooms: 3,
           bathrooms: 2,
           pricePerNight: 250000,
-          imageUrl: 'https://images.unsplash.com/photo-1499793983690-e29da59ef1c2?q=80&w=800&auto=format&fit=crop',
+          imageUrl: 'https://images.unsplash.com/photo-1499793983690-e29da59ef1c2?q=80&w=1400&auto=format&fit=crop',
           status: 'ACTIVA',
         },
-      ]);
-      console.log('✅ 3 Cabañas creadas');
+        {
+          id: '44444444-4444-4444-4444-444444444444',
+          name: 'Cabaña Guayacán',
+          description: 'Rodeada de árboles nativos y palmas de moriche. Su diseño resalta la sombra natural y el canto de las aves al amanecer, con corredor perimetral y hamacas.',
+          capacity: 4,
+          bedrooms: 2,
+          bathrooms: 1,
+          pricePerNight: 195000,
+          imageUrl: 'https://images.unsplash.com/photo-1587061949409-02df41d5e562?q=80&w=1400&auto=format&fit=crop',
+          status: 'ACTIVA',
+        },
+        {
+          id: '55555555-5555-5555-5555-555555555555',
+          name: 'Suite Yarumo',
+          description: 'Espacio boutique íntimo para escapadas en pareja. Cama king campestre, baño con acabados rústicos en piedra y solárium privado.',
+          capacity: 2,
+          bedrooms: 1,
+          bathrooms: 1,
+          pricePerNight: 165000,
+          imageUrl: 'https://images.unsplash.com/photo-1510798831971-661eb04b3739?q=80&w=1400&auto=format&fit=crop',
+          status: 'ACTIVA',
+        },
+        {
+          id: '66666666-6666-6666-6666-666666666666',
+          name: 'Refugio Palma Real',
+          description: 'La estancia más amplia de Villa MCJ para encuentros familiares extendidos. Amplia zona social integrada, comedor campestre y senderos directos.',
+          capacity: 8,
+          bedrooms: 4,
+          bathrooms: 2,
+          pricePerNight: 320000,
+          imageUrl: 'https://images.unsplash.com/photo-1542314831-c5a4d40715af?q=80&w=1400&auto=format&fit=crop',
+          status: 'ACTIVA',
+        },
+      ];
+
+      for (const p of propertiesData) {
+        await Property.upsert(p);
+      }
+      console.log('✅ 6 Cabañas sincronizadas en la base de datos');
     }
 
     // 2. System Settings (Parámetros)

@@ -2,6 +2,14 @@ import { buildApp } from './app';
 import { env } from './config/env';
 import { connectDB } from './database/sequelize';
 
+process.on('unhandledRejection', (reason, promise) => {
+  console.error('⚠️ Unhandled Rejection:', reason);
+});
+
+process.on('uncaughtException', (err) => {
+  console.error('⚠️ Uncaught Exception:', err);
+});
+
 async function start() {
   try {
     await connectDB();

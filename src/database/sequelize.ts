@@ -9,20 +9,44 @@ import { Package } from './models/Package';
 import { Inquiry } from './models/Inquiry';
 import { User } from './models/User';
 
-export const sequelize = new Sequelize(env.DATABASE_URL, {
-  dialect: 'mysql',
-  logging: false,
-  models: [
-    Property,
-    Guest,
-    Reservation,
-    Payment,
-    SystemSetting,
-    Package,
-    Inquiry,
-    User
-  ],
-});
+const isSqlite = env.DATABASE_URL.startsWith('sqlite:');
+
+export const sequelize = isSqlite
+  ? new Sequelize({
+      dialect: 'sqlite',
+      storage: env.DATABASE_URL.replace('sqlite:', ''),
+      logging: false,
+      models: [
+        Property,
+        Guest,
+        Reservation,
+        Payment,
+        SystemSetting,
+        Package,
+        Inquiry,
+        User
+      ],
+    })
+  : new Sequelize(env.DATABASE_URL, {
+      dialect: 'mysql',
+      logging: false,
+      pool: {
+        max: 5,
+        min: 0,
+        acquire: 30000,
+        idle: 10000,
+      },
+      models: [
+        Property,
+        Guest,
+        Reservation,
+        Payment,
+        SystemSetting,
+        Package,
+        Inquiry,
+        User
+      ],
+    });
 
 export const connectDB = async () => {
   try {

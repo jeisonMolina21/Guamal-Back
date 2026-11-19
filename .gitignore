@@ -21,6 +21,9 @@ yarn-error.log*
 pnpm-debug.log*
 
 # OS and IDE files
+database.sqlite
+*.sqlite
+*.sqlite3
 .DS_Store
 Thumbs.db
 .idea/
