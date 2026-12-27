@@ -320,4 +320,20 @@ POST   /api/upload
        Body:   { filename, data (base64 JPEG/PNG/WEBP, max 2 MB), houseName? }
        Que hace: Verifica magic bytes reales del archivo, lo guarda en UPLOAD_DIR y retorna
                  { success: true, url: "/uploads/<slug>.<ext>", filename }.
+
+================================================================================
+14. CHATBOT CONCIERGE IA / PROXY N8N (/api/chat)
+================================================================================
+GET    /api/chat/status
+       Acceso: PUBLICO
+       Que hace: Indica si el Concierge opera conectado a n8n (mode: "n8n") o en modo
+                 guiado grounded en BD local (mode: "local").
+
+POST   /api/chat
+       Acceso: PUBLICO (rate limit: 15 req/min)
+       Body:   { sessionId, message (max 500), context?: { page?, checkIn?, checkOut?, guests? } }
+       Que hace: Proxy seguro hacia N8N_CHAT_WEBHOOK_URL (header X-Chat-Secret, timeout 12s)
+                 inyectando contexto publico vivo (cabanas, paquetes, configuracion sin PII).
+                 Si n8n no responde o no esta configurado, responde en modo local grounded
+                 (incluye consulta redactada de codigo VMCJ-XXXXXX, cards y handoff WhatsApp).
 ================================================================================

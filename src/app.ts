@@ -21,6 +21,7 @@ import { usersRoutes } from './modules/users/users.routes';
 import { paymentsRoutes } from './modules/payments/payments.routes';
 import { uploadRoutes } from './modules/upload/upload.routes';
 import { blocksRoutes } from './modules/blocks/blocks.routes';
+import { chatRoutes } from './modules/chat/chat.routes';
 
 export async function buildApp() {
   const isProd = env.NODE_ENV === 'production';
@@ -174,6 +175,7 @@ export async function buildApp() {
       await api.register(paymentsRoutes, { prefix: '/payments' });
       await api.register(uploadRoutes, { prefix: '/upload' });
       await api.register(blocksRoutes, { prefix: '/blocks' });
+      await api.register(chatRoutes, { prefix: '/chat' });
     },
     { prefix: '/api' }
   );

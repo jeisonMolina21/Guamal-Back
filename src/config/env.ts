@@ -34,8 +34,10 @@ const envSchema = z.object({
   WOMPI_INTEGRITY_SECRET: z.string().optional().default(''),
   WOMPI_EVENTS_SECRET: z.string().optional().default(''),
 
-  // Optional n8n webhook endpoint for reservation/payment notifications
+  // Optional n8n webhook endpoints (notifications & AI Concierge chatbot)
   N8N_WEBHOOK_URL: z.string().optional().default(''),
+  N8N_CHAT_WEBHOOK_URL: z.string().optional().default(''),
+  N8N_CHAT_SECRET: z.string().optional().default(''),
 });
 
 const _env = envSchema.safeParse(process.env);

@@ -1,117 +1,34 @@
-# 🏡 Guamal (Villa MCJ) - Backend API
+# Villa MCJ (Guamal, Meta) — Backend API
 
-[![Fastify](https://img.shields.io/badge/Fastify-5.12-black?logo=fastify)](https://fastify.dev/)
-[![TypeScript](https://img.shields.io/badge/TypeScript-5.9-blue?logo=typescript)](https://www.typescriptlang.org/)
-[![Zod](https://img.shields.io/badge/Zod-Validation-3E67B1?logo=zod)](https://zod.dev/)
-[![Sequelize](https://img.shields.io/badge/Sequelize--TypeScript-6.37-52B0E7?logo=sequelize)](https://sequelize.org/)
-[![Swagger](https://img.shields.io/badge/Swagger-OpenAPI%203.0-85EA2D?logo=swagger)](https://swagger.io/)
+API RESTful en **TypeScript**, **Fastify 5**, **Zod 4** y **Sequelize-TypeScript** sobre **MariaDB** para el motor de reservas de cabañas campestres, pasarela de pagos **Wompi Colombia** (con fallback manual), panel multi-rol y portal de clientes de **Villa MCJ**.
 
-API RESTful de alto rendimiento en **TypeScript y Fastify 5** para la gestión integral de condominios, conjuntos residenciales y urbanizaciones privadas (**Villa MCJ / Guamal**).
+> Documentación completa del ecosistema: [../DOCUMENTACION_TECNICA.md](../DOCUMENTACION_TECNICA.md)  
+> Catálogo exacto de endpoints: [API_ENDPOINTS.txt](API_ENDPOINTS.txt)
 
----
+## Capacidades Principales
+- **Auth & RBAC de 4 roles (`USUARIO`, `RECEPCIONISTA`, `ADMINISTRADOR`, `SUPERADMIN`):** JWT `24h` (`purpose: 'session'`), registro público (`POST /api/auth/register`), edición de perfil (`PATCH /api/auth/me`), revocación instantánea vía `tokenVersion` (`POST /api/auth/logout`), selector multi-rol y **step-up auth** con contraseña al elevar privilegios.
+- **Motor transaccional anti-overbooking:** `READ_COMMITTED` + `FOR UPDATE`, expiración automática de holds `PENDIENTE` (30 min) mediante worker cada `60 s`, asignación automática o multi-cabaña y paquetes promocionales.
+- **Pagos Wompi Colombia + transferencia manual:** firmas de integridad SHA-256, webhook idempotente validado con `timingSafeEqual` y monto exacto en centavos, control de reembolsos y libro mayor sincronizado.
+- **Configuración centralizada y archivos:** `system_settings` (`/api/settings/public`), carga de imágenes con verificación de magic bytes (`POST /api/upload`) y servido seguro (`GET /uploads/:filename`).
+- **Automatización:** emisión no bloqueante de eventos (`reservation.created`, `reservation.cancelled`, `payment.approved`) hacia `n8n`.
 
-## 🚀 Módulos y Funcionalidades
+## Módulos (`src/modules/`)
+`admin` · `auth` · `blocks` · `guests` · `inquiries` · `packages` · `payments` (`wompi.service.ts`) · `properties` · `reservations` · `settings` · `upload` · `users`
 
-* **🔐 Autenticación & Control de Acceso (RBAC):** JWT Bearer tokens con roles para Residentes, Vigilancia y Administradores.
-* **🏠 Gestión de Propiedades:** Control de inmuebles, propietarios, arrendatarios y residentes.
-* **🎟️ Control de Invitados & Visitas:** Registro previo y autorización de accesos peatonales y vehiculares.
-* **📦 Paquetería & Encomiendas:** Notificación y seguimiento de paquetes en portería.
-* **💳 Pagos & Facturación:** Registro de cuotas de administración y comprobantes de pago.
-* **📅 Reservas de Áreas Comunes:** Agenda para quiosco, piscina, salón social y zonas BBQ.
-* **📬 PQRS & Consultas:** Canal directo de peticiones, quejas y reclamos con la administración.
-* **📖 Documentación Swagger UI:** Catálogo interactivo de endpoints integrado con validaciones en tiempo real por **Zod**.
+## Variables de Entorno Clave
+Ver `src/config/env.ts` y `.env.example` (nunca subir secretos reales):
+- Obligatorias: `DATABASE_URL`, `JWT_SECRET`
+- Opcionales: `NODE_ENV`, `PORT`, `HOST`, `PUBLIC_SITE_URL`, `CORS_ORIGINS`, `UPLOAD_DIR`, `BOOTSTRAP_ADMIN_*`, `WOMPI_*`, `N8N_WEBHOOK_URL`
 
----
-
-## 🛠️ Stack Tecnológico
-
-* **Framework:** [Fastify 5](https://fastify.dev/) con arquitectura tipada `fastify-type-provider-zod`.
-* **Lenguaje:** [TypeScript 5](https://www.typescriptlang.org/) ejecutado con `tsx` para Hot Reloading ultrarrápido.
-* **ORM:** `sequelize-typescript` sobre motor MySQL / MariaDB.
-* **Validación de Esquemas:** [Zod](https://zod.dev/).
-* **Documentación:** `@fastify/swagger` y `@fastify/swagger-ui`.
-* **Seguridad:** `@fastify/cors`, `@fastify/jwt`, `@fastify/rate-limit`, `bcryptjs`.
-* **Logging:** Pino Logger con salida formateada `pino-pretty`.
-
----
-
-## 📂 Estructura del Proyecto
-
-```
-Back/
-├── src/
-│   ├── config/             # Configuración de base de datos, JWT y CORS
-│   ├── database/           # Modelos de Sequelize y script de seed
-│   ├── middleware/         # Autenticación JWT y validadores de rol
-│   ├── modules/
-│   │   ├── admin/          # Métricas y control administrativo
-│   │   ├── auth/           # Login, registro y refresh token
-│   │   ├── guests/         # Control de visitantes y accesos
-│   │   ├── inquiries/      # PQRS y soporte interno
-│   │   ├── packages/       # Recepción de correspondencia y paquetería
-│   │   ├── payments/       # Pagos y cuotas de administración
-│   │   ├── properties/     # Inmuebles y asignación de residentes
-│   │   ├── reservations/   # Calendario y reservas de zonas comunes
-│   │   └── users/          # Gestión de perfiles y usuarios
-│   ├── app.ts              # Pipeline de Fastify, plugins y rutas
-│   └── server.ts           # Inicialización y listener HTTP
-├── .env.example            # Plantilla de variables de entorno
-├── Dockerfile              # Contenedor para despliegue en servidor/Docker
-├── tsconfig.json           # Configuración del compilador TypeScript
-└── package.json            # Scripts y dependencias
-```
-
----
-
-## ⚙️ Configuración e Instalación
-
-### 1. Clonar el repositorio
-```bash
-git clone https://github.com/jeisonMolina21/Guamal-Back.git
-cd Guamal-Back
-```
-
-### 2. Instalar dependencias
-```bash
-npm install
-```
-
-### 3. Variables de entorno
-Copia `.env.example` a `.env`:
-```bash
-cp .env.example .env
-```
-
-Configura tus credenciales:
-```env
-PORT=3000
-HOST=0.0.0.0
-NODE_ENV=development
-DATABASE_URL="mysql://usuario:password@localhost:3306/villa_mcj"
-JWT_SECRET="tu_jwt_secret_seguro_aqui"
-```
-
----
-
-## ▶️ Scripts de Ejecución
-
+## Scripts
 | Comando | Descripción |
 |---|---|
-| `npm run dev` | Inicia el servidor en modo desarrollo con recarga en caliente (`tsx watch`). |
-| `npm run build` | Compila el código TypeScript a JavaScript en `dist/`. |
-| `npm start` | Ejecuta el servidor en modo producción. |
-| `npm run seed` | Siembra los datos iniciales de prueba y roles en la base de datos. |
+| `npm run dev` | Desarrollo con recarga en caliente (`tsx watch src/server.ts`). |
+| `npm run build` | Compila TypeScript a `dist/`. |
+| `npm run start` | Inicia la API con `tsx src/server.ts`. |
+| `npm run migrate` | Ejecuta migraciones e índices idempotentes (`src/database/migrate.ts`). |
+| `npm run seed` | Carga datos semilla de ejemplo (solo desarrollo). |
 
----
-
-## 📖 Documentación Swagger
-
-Con el servidor corriendo localmente, accede a la documentación interactiva en:
-```
-http://localhost:3000/documentation
-```
-
----
-
-## 📄 Licencia
-Este proyecto es privado e institucional.
+## Salud y Swagger
+- Healthcheck: `GET /health` → `{ status: "ok", db: "up" }`
+- OpenAPI / Swagger UI (solo `NODE_ENV !== 'production'`): `GET /docs`
