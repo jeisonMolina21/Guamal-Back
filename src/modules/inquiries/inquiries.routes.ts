@@ -10,7 +10,7 @@ export const inquiriesRoutes: FastifyPluginAsyncZod = async (app) => {
       tags: ['Inquiries'],
       summary: 'Get all inquiries and prospective leads (Staff only)',
       querystring: z.object({
-        status: z.string().optional(),
+        status: z.enum(['NUEVO', 'EN_SEGUIMIENTO', 'COTIZADO', 'CONVERTIDO', 'DESCARTADO']).optional(),
         channel: z.string().optional(),
       }),
     },
@@ -42,8 +42,8 @@ export const inquiriesRoutes: FastifyPluginAsyncZod = async (app) => {
       tags: ['Inquiries'],
       summary: 'Create a new prospective lead or inquiry (Public)',
       body: z.object({
-        fullName: z.string().min(2).max(160),
-        phone: z.string().min(7).max(40),
+        fullName: z.string().trim().min(2).max(160),
+        phone: z.string().trim().max(40).optional().default(''),
         email: z.string().trim().email().optional().or(z.literal('')),
         channel: z.string().max(60).default('WIDGET_WHATSAPP'),
         datesOfInterest: z.string().max(120).optional(),

@@ -2,7 +2,9 @@ import { FastifyPluginAsyncZod } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import { AvailabilityBlock } from '../../database/models/AvailabilityBlock';
 import { Property } from '../../database/models/Property';
-import { isValidIsoDate } from '../../utils/dates';
+import { Reservation } from '../../database/models/Reservation';
+import { Op } from 'sequelize';
+import { isValidIsoDate, parseAssignedPropertyIds } from '../../utils/dates';
 import { requireRole, STAFF_ROLES } from '../../middleware/auth';
 
 export const blocksRoutes: FastifyPluginAsyncZod = async (app) => {
@@ -36,7 +38,7 @@ export const blocksRoutes: FastifyPluginAsyncZod = async (app) => {
       tags: ['Availability Blocks'],
       summary: 'Block a date range for a cabin (maintenance, owner use, event)',
       body: z.object({
-        propertyId: z.string().min(1),
+        propertyId: z.string().trim().min(1),
         startDate: z.string(),
         endDate: z.string(),
         type: z.enum(['MANTENIMIENTO', 'BLOQUEO_ADMIN', 'EVENTO']).default('MANTENIMIENTO'),
@@ -56,6 +58,23 @@ export const blocksRoutes: FastifyPluginAsyncZod = async (app) => {
       const property = await Property.findByPk(propertyId);
       if (!property) {
         return reply.code(404).send({ error: 'Cabaña no encontrada.' });
+      }
+
+      const activeOverlaps = await Reservation.findAll({
+        where: {
+          status: { [Op.in]: ['CONFIRMADA', 'CHECK_IN'] },
+          checkIn: { [Op.lt]: endDate },
+          checkOut: { [Op.gt]: startDate },
+        },
+        attributes: ['id', 'reservationCode', 'propertyId', 'assignedPropertyIds'],
+      });
+      const conflict = activeOverlaps.find((r) =>
+        parseAssignedPropertyIds(r.assignedPropertyIds, r.propertyId).includes(propertyId)
+      );
+      if (conflict) {
+        return reply.code(409).send({
+          error: `Conflicto: la cabaña ya tiene la reserva confirmada ${conflict.reservationCode || conflict.id} en esas fechas.`,
+        });
       }
 
       const block = await AvailabilityBlock.create({

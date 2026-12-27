@@ -56,7 +56,7 @@ export async function buildApp() {
         cb(null, true);
         return;
       }
-      cb(new Error('Origin not allowed by CORS'), false);
+      cb(Object.assign(new Error('Origin not allowed by CORS'), { statusCode: 403 }), false);
     },
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],

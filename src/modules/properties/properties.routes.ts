@@ -23,7 +23,14 @@ export const propertiesRoutes: FastifyPluginAsyncZod = async (app) => {
     try {
       const { guests, checkIn, checkOut, all } = request.query;
 
-      if (all === 'true' && (await isActiveStaffRequest(request))) {
+      if (all === 'true') {
+        const isStaff = await isActiveStaffRequest(request);
+        if (!isStaff) {
+          return reply.code(401).send({ error: 'No autorizado para listar propiedades inactivas.' });
+        }
+        if (request.user?.role !== 'SUPERADMIN' && request.user?.role !== 'ADMINISTRADOR') {
+          return reply.code(403).send({ error: 'Acceso denegado: solo administradores.' });
+        }
         return await Property.findAll({ order: [['capacity', 'ASC']] });
       }
 
@@ -256,7 +263,7 @@ export const propertiesRoutes: FastifyPluginAsyncZod = async (app) => {
       tags: ['Properties'],
       summary: 'Create a new property',
       body: z.object({
-        name: z.string().min(2),
+        name: z.string().trim().min(2),
         description: z.string().optional().default(''),
         capacity: z.coerce.number().int().min(1),
         pricePerNight: z.coerce.number().positive(),
@@ -284,7 +291,7 @@ export const propertiesRoutes: FastifyPluginAsyncZod = async (app) => {
       summary: 'Update property by ID',
       params: z.object({ id: z.string() }),
       body: z.object({
-        name: z.string().min(2).optional(),
+        name: z.string().trim().min(2).optional(),
         description: z.string().optional(),
         capacity: z.coerce.number().int().min(1).optional(),
         pricePerNight: z.coerce.number().positive().optional(),
@@ -321,6 +328,23 @@ export const propertiesRoutes: FastifyPluginAsyncZod = async (app) => {
       const property = await Property.findByPk(request.params.id);
       if (!property) {
         return reply.code(404).send({ error: 'Property not found' });
+      }
+      const linkedReservations = await Reservation.findAll({
+        attributes: ['id', 'propertyId', 'assignedPropertyIds'],
+      });
+      const hasRes = linkedReservations.some((r) =>
+        parseAssignedPropertyIds(r.assignedPropertyIds, r.propertyId).includes(property.id)
+      );
+      if (hasRes) {
+        return reply.code(409).send({
+          error: 'No se puede eliminar esta cabaña porque tiene reservas asociadas. Cámbiala a INACTIVA.',
+        });
+      }
+      const hasBlock = await AvailabilityBlock.count({ where: { propertyId: property.id } });
+      if (hasBlock > 0) {
+        return reply.code(409).send({
+          error: 'Elimina primero los bloqueos de calendario de esta cabaña antes de borrarla.',
+        });
       }
       await property.destroy();
       return reply.send({ success: true, message: 'Property deleted' });

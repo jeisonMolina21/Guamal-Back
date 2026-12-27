@@ -26,7 +26,7 @@ GET    /uploads/:filename
        Acceso: PUBLICO
        Que hace: Sirve imagenes reales subidas para las cabanas (.jpg, .jpeg, .png, .webp)
                  con proteccion contra path traversal y Cache-Control.
-       Respuestas: 200 imagen | 400 nombre invalido | 404 no encontrada
+       Respuestas: 200 imagen | 400 nombre invalido | 403 acceso denegado | 404 no encontrada
 
 ================================================================================
 2. AUTENTICACION (/api/auth)
@@ -52,7 +52,7 @@ GET    /api/auth/me
 3. PROPIEDADES / CABANAS (/api/properties)
 ================================================================================
 GET    /api/properties
-       Acceso: PUBLICO (?all=true requiere STAFF para ver cabanas inactivas/mantenimiento)
+       Acceso: PUBLICO (?all=true requiere ADMIN para ver cabanas inactivas/mantenimiento)
        Query:  guests?, checkIn? (YYYY-MM-DD), checkOut? (YYYY-MM-DD), all? (true|false)
        Que hace: Lista cabanas activas disponibles en tiempo real descontando reservas
                  vigentes y bloqueos manuales.
@@ -95,7 +95,7 @@ GET    /api/reservations/:identifier
                  oculta datos personales del huesped y logs internos.
 
 POST   /api/reservations
-       Acceso: PUBLICO (rate limit global)
+       Acceso: PUBLICO (rate limit: 20 req/min)
        Body:   { propertyId? | propertyIds?, autoCombine?, packageSlug?, checkInDate, checkOutDate, guestsCount, guest: { name, email, phone, documentId?, cityOrigin? }, source?, notes? }
        Que hace: Crea una reserva con validacion estricta de fechas (America/Bogota),
                  bloqueos, descuentos por paquete, bloqueo transaccional anti-overbooking,
@@ -103,7 +103,7 @@ POST   /api/reservations
 
 POST   /api/reservations/:id/cancel
        Acceso: DUAL (Huesped debe enviar guestEmail coincidente | STAFF sin restriccion)
-       Body:   { reason?, guestEmail?, actor? }
+       Body:   { reason?, guestEmail? }
        Que hace: Cancela la reserva calculando automaticamente la politica de reembolso
                  (>=72h: 100%, 24-72h: 50%, <24h: 0%), libera inventario y dispara webhook n8n.
 
@@ -122,8 +122,8 @@ GET    /api/payments/config
                  instrucciones publicas de transferencia (Bancolombia / Nequi / Daviplata).
 
 POST   /api/payments/checkout
-       Acceso: PUBLICO
-       Body:   { reservationId | reservationCode, mode? (deposit|full) }
+       Acceso: PUBLICO (rate limit: 20 req/min)
+       Body:   { reservationId (ID o codigo VMCJ-XXXXXX), paymentOption? ("DEPOSIT"|"FULL", default "DEPOSIT") }
        Que hace: Inicializa el pago del anticipo o saldo total. En modo Wompi firma la
                  integridad SHA-256; sin llaves Wompi opera en modo transferencia manual.
 
@@ -202,8 +202,8 @@ GET    /api/inquiries
        Que hace: Lista consultas y prospectos capturados desde web o widget de WhatsApp.
 
 POST   /api/inquiries
-       Acceso: PUBLICO
-       Body:   { fullName, email?, phone?, channel?, desiredDates?, guestsCount?, message? }
+       Acceso: PUBLICO (rate limit: 15 req/min)
+       Body:   { fullName, phone? (opcional), email?, channel?, datesOfInterest?, guestsCount?, message? }
        Que hace: Registra un nuevo lead o consulta publica en el CRM.
 
 PUT    /api/inquiries/:id
@@ -215,7 +215,7 @@ PUT    /api/inquiries/:id
 9. PAQUETES Y PROMOCIONES (/api/packages)
 ================================================================================
 GET    /api/packages
-       Acceso: PUBLICO (?all=true requiere STAFF)
+       Acceso: PUBLICO (?all=true requiere ADMIN)
        Que hace: Lista paquetes/promociones activos aplicables en reservas.
 
 GET    /api/packages/:identifier

@@ -228,15 +228,19 @@ export const paymentsRoutes: FastifyPluginAsyncZod = async (app) => {
           return { notFound: true };
         }
 
-        // Amount guard: compare expected COP cents against incoming amount_in_cents
+        // Amount guard: strictly require numeric finite amount_in_cents matching expected COP cents
         const expectedCents = Math.round(Number(payment.amount)) * 100;
-        if (typeof tx.amount_in_cents === 'number' && tx.amount_in_cents !== expectedCents) {
+        if (
+          typeof tx.amount_in_cents !== 'number' ||
+          !Number.isFinite(tx.amount_in_cents) ||
+          tx.amount_in_cents !== expectedCents
+        ) {
           await logReservationEvent(
             {
               reservationId: payment.reservationId,
               action: 'WEBHOOK_AMOUNT_MISMATCH',
               actor: 'WOMPI_WEBHOOK',
-              metadata: { paymentId: payment.id, expectedCents, receivedCents: tx.amount_in_cents },
+              metadata: { paymentId: payment.id, expectedCents, receivedCents: tx.amount_in_cents ?? null },
             },
             t
           );
@@ -330,7 +334,7 @@ export const paymentsRoutes: FastifyPluginAsyncZod = async (app) => {
           {
             reservationId: payment.reservationId,
             action: 'PAYMENT_REFUNDED',
-            actor: 'ADMIN',
+            actor: request.user.role,
             metadata: { paymentId: payment.id, amount: payment.amount, reason: request.body?.reason || null },
           },
           t
@@ -426,18 +430,28 @@ export const paymentsRoutes: FastifyPluginAsyncZod = async (app) => {
           {
             reservationId: reservation.id,
             action: 'MANUAL_PAYMENT_RECORDED',
-            actor: 'ADMIN',
+            actor: request.user.role,
             metadata: { paymentId: payment.id, amount: payment.amount, method: payment.method, status: payment.status },
           },
           t
         );
 
-        await syncReservationAndGuestFinancials(reservation.id, t);
-        return { payment };
+        const syncedRes = await syncReservationAndGuestFinancials(reservation.id, t);
+        return { payment, reservationCode: syncedRes?.reservationCode || null };
       });
 
       if ('error' in outcome && outcome.error) {
         return reply.code(outcome.error.code).send({ error: outcome.error.message });
+      }
+      if (outcome.payment.status === 'APROBADO') {
+        emitN8nEvent('payment.approved', {
+          paymentId: outcome.payment.id,
+          reservationId: outcome.payment.reservationId,
+          reservationCode: outcome.reservationCode,
+          amount: outcome.payment.amount,
+          method: outcome.payment.method,
+          source: request.user.role,
+        });
       }
       return reply.code(201).send(outcome.payment);
     } catch (error) {
@@ -471,6 +485,9 @@ export const paymentsRoutes: FastifyPluginAsyncZod = async (app) => {
         if (!payment) return null;
 
         const prevStatus = payment.status;
+        if (request.body.status === 'REEMBOLSADO' && prevStatus !== 'APROBADO') {
+          return { invalidTransition: true };
+        }
         payment.status = request.body.status;
         await payment.save({ transaction: t });
 
@@ -480,7 +497,7 @@ export const paymentsRoutes: FastifyPluginAsyncZod = async (app) => {
             action: 'PAYMENT_STATUS_CHANGED',
             fromStatus: prevStatus,
             toStatus: payment.status,
-            actor: 'ADMIN',
+            actor: request.user.role,
             metadata: { paymentId: payment.id },
           },
           t
@@ -493,6 +510,12 @@ export const paymentsRoutes: FastifyPluginAsyncZod = async (app) => {
       if (!updated) {
         return reply.code(404).send({ error: 'Payment not found' });
       }
+      if ('invalidTransition' in updated && updated.invalidTransition) {
+        return reply.code(409).send({ error: 'Solo se pueden reembolsar pagos aprobados.' });
+      }
+      if (!updated.payment) {
+        return reply.code(404).send({ error: 'Payment not found' });
+      }
       if (updated.prevStatus !== 'APROBADO' && updated.payment.status === 'APROBADO') {
         emitN8nEvent('payment.approved', {
           paymentId: updated.payment.id,
@@ -500,7 +523,7 @@ export const paymentsRoutes: FastifyPluginAsyncZod = async (app) => {
           reservationCode: updated.reservationCode,
           amount: updated.payment.amount,
           method: updated.payment.method,
-          source: 'ADMIN',
+          source: request.user.role,
         });
       }
       return reply.send(updated.payment);

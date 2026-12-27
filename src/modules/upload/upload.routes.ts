@@ -1,5 +1,6 @@
 import { FastifyPluginAsyncZod } from 'fastify-type-provider-zod';
 import { z } from 'zod';
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { env } from '../../config/env';
@@ -71,7 +72,8 @@ export const uploadRoutes: FastifyPluginAsyncZod = async (app) => {
         .replace(/-+/g, '-')
         .replace(/^-|-$/g, '');
 
-      const finalFileName = `${rawSlug || 'casa'}${detectedExt}`;
+      const suffix = crypto.randomBytes(3).toString('hex');
+      const finalFileName = `${rawSlug || 'casa'}-${suffix}${detectedExt}`;
       const targetDir = env.UPLOAD_DIR.trim()
         ? path.resolve(env.UPLOAD_DIR.trim())
         : path.resolve(process.cwd(), '../Front/public/uploads');

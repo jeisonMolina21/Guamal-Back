@@ -117,14 +117,14 @@ export const reservationsRoutes: FastifyPluginAsyncZod = async (app) => {
         checkInDate: z.string(),
         checkOutDate: z.string(),
         guestsCount: z.number().int().min(1).max(40),
-        source: z.string().default('WEB_DIRECT'),
-        notes: z.string().optional(),
+        source: z.enum(['WEB_DIRECT', 'WHATSAPP', 'ADMIN', 'WALK_IN', 'AIRBNB', 'BOOKING']).default('WEB_DIRECT'),
+        notes: z.string().max(1000).optional(),
         guest: z.object({
-          name: z.string().min(2),
+          name: z.string().trim().min(2),
           email: z.string().trim().email(),
-          phone: z.string().min(7),
-          documentId: z.string().optional(),
-          cityOrigin: z.string().optional(),
+          phone: z.string().trim().min(7),
+          documentId: z.string().max(40).optional(),
+          cityOrigin: z.string().max(100).optional(),
         }),
       }),
     },
@@ -198,28 +198,7 @@ export const reservationsRoutes: FastifyPluginAsyncZod = async (app) => {
             )
           );
 
-          let selectedProperties: Property[] = [];
-          if (requestedIds.length > 0) {
-            for (const id of requestedIds) {
-              const found = byId.get(id);
-              if (!found) {
-                throw {
-                  status: 404,
-                  code: 'PROPERTY_NOT_FOUND',
-                  message: 'Una o más cabañas seleccionadas no están disponibles o no existen.',
-                };
-              }
-              selectedProperties.push(found);
-            }
-          } else {
-            const byCapacity = [...allActiveProperties].sort((a, b) => a.capacity - b.capacity);
-            const singleFit = byCapacity.find((p) => p.capacity >= guestsCount);
-            selectedProperties = singleFit
-              ? [singleFit]
-              : [...allActiveProperties].sort((a, b) => b.capacity - a.capacity);
-          }
-
-          // 3. Gather occupied IDs from active reservations AND AvailabilityBlocks
+          // 3. Gather occupied IDs from active reservations AND AvailabilityBlocks FIRST
           const [overlappingReservations, overlappingBlocks] = await Promise.all([
             Reservation.findAll({
               where: {
@@ -259,7 +238,19 @@ export const reservationsRoutes: FastifyPluginAsyncZod = async (app) => {
             occupiedIds.add(block.propertyId);
           }
 
+          let selectedProperties: Property[] = [];
           if (requestedIds.length > 0) {
+            for (const id of requestedIds) {
+              const found = byId.get(id);
+              if (!found) {
+                throw {
+                  status: 404,
+                  code: 'PROPERTY_NOT_FOUND',
+                  message: 'Una o más cabañas seleccionadas no están disponibles o no existen.',
+                };
+              }
+              selectedProperties.push(found);
+            }
             if (selectedProperties.some((p) => occupiedIds.has(p.id))) {
               throw {
                 status: 409,
@@ -269,7 +260,12 @@ export const reservationsRoutes: FastifyPluginAsyncZod = async (app) => {
               };
             }
           } else {
-            selectedProperties = selectedProperties.filter((p) => !occupiedIds.has(p.id));
+            const freeProps = allActiveProperties.filter((p) => !occupiedIds.has(p.id));
+            const byCapacity = [...freeProps].sort((a, b) => a.capacity - b.capacity);
+            const singleFit = byCapacity.find((p) => p.capacity >= guestsCount);
+            selectedProperties = singleFit
+              ? [singleFit]
+              : [...freeProps].sort((a, b) => b.capacity - a.capacity);
           }
 
           // 4. Capacity check + optional auto-combine
@@ -368,9 +364,9 @@ export const reservationsRoutes: FastifyPluginAsyncZod = async (app) => {
             }
 
             if (pkg.fixedPrice != null && Number(pkg.fixedPrice) > 0) {
-              const fixed = Math.round(Number(pkg.fixedPrice));
-              discountApplied = Math.max(0, subtotal - fixed);
-              subtotal = fixed;
+              const fixedTotal = Math.round(Number(pkg.fixedPrice)) * nights;
+              discountApplied = Math.max(0, subtotal - fixedTotal);
+              subtotal = fixedTotal;
             } else if (Number(pkg.discountPercentage) > 0) {
               const pct = Math.min(100, Number(pkg.discountPercentage));
               discountApplied = Math.round((subtotal * pct) / 100);
@@ -396,7 +392,8 @@ export const reservationsRoutes: FastifyPluginAsyncZod = async (app) => {
 
           // 6. Upsert guest (starts at totalStays: 0; incremented only once confirmed!)
           const fullName = guest.name.trim();
-          const [guestRecord] = await Guest.findOrCreate({
+          // Do not overwrite existing guest contact fields on unauthenticated public booking
+          const [guestRecord, wasCreated] = await Guest.findOrCreate({
             where: { email: normalizedEmail },
             defaults: {
               fullName,
@@ -411,11 +408,18 @@ export const reservationsRoutes: FastifyPluginAsyncZod = async (app) => {
             transaction: t,
           });
 
-          guestRecord.fullName = fullName;
-          guestRecord.phone = guest.phone.trim();
-          if (guest.documentId?.trim()) guestRecord.documentId = guest.documentId.trim();
-          if (guest.cityOrigin?.trim()) guestRecord.cityOrigin = guest.cityOrigin.trim();
-          await guestRecord.save({ transaction: t });
+          if (!wasCreated) {
+            let dirty = false;
+            if (!guestRecord.documentId && guest.documentId?.trim()) {
+              guestRecord.documentId = guest.documentId.trim();
+              dirty = true;
+            }
+            if (!guestRecord.cityOrigin && guest.cityOrigin?.trim()) {
+              guestRecord.cityOrigin = guest.cityOrigin.trim();
+              dirty = true;
+            }
+            if (dirty) await guestRecord.save({ transaction: t });
+          }
 
           // 7. Create reservation + audit log
           const reservationCode = await generateUniqueReservationCode(t);
@@ -443,8 +447,8 @@ export const reservationsRoutes: FastifyPluginAsyncZod = async (app) => {
               depositRequired,
               balanceDue: totalPrice,
               expiresAt,
-              source: source || 'WEB_DIRECT',
-              notes: notes?.trim() || autoNotes || null,
+              source: 'WEB_DIRECT',
+              notes: [notes?.trim(), autoNotes].filter(Boolean).join(' | ') || null,
             },
             { transaction: t }
           );
@@ -487,9 +491,9 @@ export const reservationsRoutes: FastifyPluginAsyncZod = async (app) => {
         totalPrice: result.newReservation.totalPrice,
         depositRequired: result.newReservation.depositRequired,
         assignedHouses: result.assignedHouses,
-        guestName: guest.name,
+        guestName: guest.name.trim(),
         guestEmail: guest.email.trim().toLowerCase(),
-        guestPhone: guest.phone,
+        guestPhone: guest.phone.trim(),
         manageUrl: `${env.PUBLIC_SITE_URL}/reservar/mi-reserva?code=${encodeURIComponent(result.newReservation.reservationCode || '')}`,
       });
 
@@ -523,7 +527,6 @@ export const reservationsRoutes: FastifyPluginAsyncZod = async (app) => {
       body: z.object({
         reason: z.string().max(300).optional(),
         guestEmail: z.string().trim().email().optional(),
-        actor: z.string().optional().default('GUEST'),
       }).optional(),
     },
   }, async (request, reply) => {
@@ -532,14 +535,17 @@ export const reservationsRoutes: FastifyPluginAsyncZod = async (app) => {
       const reason = request.body?.reason?.trim();
       const guestEmail = request.body?.guestEmail?.trim().toLowerCase();
       const isStaff = await isActiveStaffRequest(request);
-      const actor = isStaff ? request.user.role : request.body?.actor || 'GUEST';
+      const actor = isStaff ? request.user.role : 'GUEST';
 
       const outcome = await sequelize.transaction(async (t) => {
-        const include = [{ model: Guest }];
+        const include = [
+          { model: Guest },
+          { model: Property, attributes: ['id', 'name', 'imageUrl'] },
+        ];
         let reservation = await Reservation.findByPk(id, { include, transaction: t, lock: t.LOCK.UPDATE });
         if (!reservation) {
           reservation = await Reservation.findOne({
-            where: { reservationCode: id },
+            where: { reservationCode: id.trim().toUpperCase() },
             include,
             transaction: t,
             lock: t.LOCK.UPDATE,
@@ -599,7 +605,27 @@ export const reservationsRoutes: FastifyPluginAsyncZod = async (app) => {
         );
 
         const synced = await syncReservationAndGuestFinancials(reservation.id, t);
-        return { reservation: synced, policy };
+        const propJson = reservation.property
+          ? { id: reservation.property.id, name: reservation.property.name, imageUrl: reservation.property.imageUrl }
+          : null;
+        return {
+          reservation: isStaff
+            ? { ...(synced?.toJSON() || reservation.toJSON()), property: propJson }
+            : {
+                id: reservation.id,
+                reservationCode: reservation.reservationCode,
+                checkIn: reservation.checkIn,
+                checkOut: reservation.checkOut,
+                guestsCount: reservation.guestsCount,
+                totalPrice: reservation.totalPrice,
+                depositRequired: reservation.depositRequired,
+                balanceDue: synced?.balanceDue ?? reservation.balanceDue,
+                status: 'CANCELADA',
+                expiresAt: null,
+                property: propJson,
+              },
+          policy,
+        };
       });
 
       if ('error' in outcome && outcome.error) {
@@ -663,13 +689,48 @@ export const reservationsRoutes: FastifyPluginAsyncZod = async (app) => {
         await reservation.save({ transaction: t });
 
         if (fromStatus !== status) {
+          if (status === 'CONFIRMADA' && fromStatus === 'PENDIENTE') {
+            const targetIds = new Set(
+              parseAssignedPropertyIds(reservation.assignedPropertyIds, reservation.propertyId)
+            );
+            const now = new Date();
+            const overlapping = await Reservation.findAll({
+              where: {
+                id: { [Op.ne]: reservation.id },
+                checkIn: { [Op.lt]: reservation.checkOut },
+                checkOut: { [Op.gt]: reservation.checkIn },
+                [Op.or]: [
+                  { status: { [Op.in]: ['CONFIRMADA', 'CHECK_IN'] } },
+                  {
+                    status: 'PENDIENTE',
+                    [Op.or]: [{ expiresAt: { [Op.gt]: now } }, { expiresAt: null }],
+                  },
+                ],
+              },
+              attributes: ['id', 'propertyId', 'assignedPropertyIds'],
+              transaction: t,
+            });
+            if (
+              overlapping.some((o) =>
+                parseAssignedPropertyIds(o.assignedPropertyIds, o.propertyId).some((pid) => targetIds.has(pid))
+              )
+            ) {
+              return {
+                error: {
+                  code: 409,
+                  message: 'No se puede confirmar: otra reserva ya ocupa estas fechas.',
+                },
+              };
+            }
+          }
+
           await logReservationEvent(
             {
               reservationId: reservation.id,
               action: 'STATUS_CHANGED',
               fromStatus,
               toStatus: status,
-              actor: 'ADMIN',
+              actor: request.user.role,
               metadata: notes ? { notes } : null,
             },
             t

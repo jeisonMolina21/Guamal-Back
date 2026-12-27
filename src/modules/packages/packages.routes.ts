@@ -1,6 +1,8 @@
 import { FastifyPluginAsyncZod } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import { Package } from '../../database/models/Package';
+import { UniqueConstraintError } from 'sequelize';
+import { isValidIsoDate } from '../../utils/dates';
 import { ADMIN_ROLES, isActiveStaffRequest, requireRole } from '../../middleware/auth';
 
 export const packagesRoutes: FastifyPluginAsyncZod = async (app) => {
@@ -15,9 +17,18 @@ export const packagesRoutes: FastifyPluginAsyncZod = async (app) => {
   }, async (request, reply) => {
     try {
       const wantAll = request.query.all === 'true';
-      const allowAll = wantAll && (await isActiveStaffRequest(request));
+      if (wantAll) {
+        const isStaff = await isActiveStaffRequest(request);
+        if (!isStaff) {
+          return reply.code(401).send({ error: 'No autorizado para listar paquetes inactivos.' });
+        }
+        if (request.user?.role !== 'SUPERADMIN' && request.user?.role !== 'ADMINISTRADOR') {
+          return reply.code(403).send({ error: 'Acceso denegado: solo administradores.' });
+        }
+        return await Package.findAll({ order: [['createdAt', 'DESC']] });
+      }
       return await Package.findAll({
-        where: allowAll ? {} : { isActive: true },
+        where: { isActive: true },
         order: [['createdAt', 'DESC']],
       });
     } catch (error) {
@@ -35,7 +46,8 @@ export const packagesRoutes: FastifyPluginAsyncZod = async (app) => {
   }, async (request, reply) => {
     try {
       const { identifier } = request.params;
-      let pkg = await Package.findOne({ where: { slug: identifier } });
+      const slugNorm = identifier.toLowerCase().trim();
+      let pkg = await Package.findOne({ where: { slug: slugNorm } });
       if (!pkg) pkg = await Package.findByPk(identifier);
       if (!pkg) return reply.code(404).send({ error: 'Package not found' });
 
@@ -55,11 +67,11 @@ export const packagesRoutes: FastifyPluginAsyncZod = async (app) => {
       tags: ['Packages'],
       summary: 'Create a new promotional package (Admin only)',
       body: z.object({
-        title: z.string().min(3).max(160),
-        slug: z.string().min(3).max(120).regex(/^[a-z0-9-]+$/),
-        description: z.string().max(2000),
+        title: z.string().trim().min(3).max(160),
+        slug: z.string().trim().min(3).max(120).regex(/^[a-z0-9-]+$/),
+        description: z.string().trim().min(1).max(2000),
         discountPercentage: z.number().min(0).max(100).default(0),
-        fixedPrice: z.number().min(0).optional(),
+        fixedPrice: z.number().positive().optional(),
         minNights: z.number().int().min(1).default(1),
         minGuests: z.number().int().min(1).default(1),
         startDate: z.string().optional(),
@@ -70,12 +82,25 @@ export const packagesRoutes: FastifyPluginAsyncZod = async (app) => {
     },
   }, async (request, reply) => {
     try {
+      const { startDate, endDate } = request.body;
+      if (startDate && !isValidIsoDate(startDate)) {
+        return reply.code(400).send({ error: 'startDate inválida (usa YYYY-MM-DD).' });
+      }
+      if (endDate && !isValidIsoDate(endDate)) {
+        return reply.code(400).send({ error: 'endDate inválida (usa YYYY-MM-DD).' });
+      }
+      if (startDate && endDate && endDate < startDate) {
+        return reply.code(400).send({ error: 'endDate no puede ser anterior a startDate.' });
+      }
       const pkg = await Package.create({
         ...request.body,
         slug: request.body.slug.toLowerCase().trim(),
       });
       return reply.code(201).send(pkg);
     } catch (error) {
+      if (error instanceof UniqueConstraintError) {
+        return reply.code(409).send({ error: 'Ya existe un paquete con ese slug.' });
+      }
       request.log.error(error);
       return reply.code(500).send({ error: 'Failed to create package' });
     }
@@ -88,10 +113,10 @@ export const packagesRoutes: FastifyPluginAsyncZod = async (app) => {
       summary: 'Update a promotional package (Admin only)',
       params: z.object({ id: z.string().min(1) }),
       body: z.object({
-        title: z.string().min(3).max(160).optional(),
-        description: z.string().max(2000).optional(),
+        title: z.string().trim().min(3).max(160).optional(),
+        description: z.string().trim().max(2000).optional(),
         discountPercentage: z.number().min(0).max(100).optional(),
-        fixedPrice: z.number().min(0).optional(),
+        fixedPrice: z.number().positive().nullable().optional(),
         minNights: z.number().int().min(1).optional(),
         minGuests: z.number().int().min(1).optional(),
         startDate: z.string().optional(),

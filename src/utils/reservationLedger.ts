@@ -32,8 +32,33 @@ export async function syncReservationAndGuestFinancials(
     depositRequired > 0 &&
     approvedSum >= depositRequired
   ) {
-    reservation.status = 'CONFIRMADA';
-    reservation.expiresAt = null;
+    // Re-check overlap conflict before auto-promoting an expired hold
+    const now = new Date();
+    const { parseAssignedPropertyIds } = await import('./dates');
+    const targetIds = new Set(parseAssignedPropertyIds(reservation.assignedPropertyIds, reservation.propertyId));
+    const conflicting = await Reservation.findAll({
+      where: {
+        id: { [Op.ne]: reservation.id },
+        checkIn: { [Op.lt]: reservation.checkOut },
+        checkOut: { [Op.gt]: reservation.checkIn },
+        [Op.or]: [
+          { status: { [Op.in]: ['CONFIRMADA', 'CHECK_IN'] } },
+          {
+            status: 'PENDIENTE',
+            [Op.or]: [{ expiresAt: { [Op.gt]: now } }, { expiresAt: null }],
+          },
+        ],
+      },
+      attributes: ['id', 'propertyId', 'assignedPropertyIds'],
+      transaction,
+    });
+    const hasConflict = conflicting.some((other) =>
+      parseAssignedPropertyIds(other.assignedPropertyIds, other.propertyId).some((pid) => targetIds.has(pid))
+    );
+    if (!hasConflict) {
+      reservation.status = 'CONFIRMADA';
+      reservation.expiresAt = null;
+    }
   } else if (CONFIRMED_STATUSES.includes(reservation.status) || reservation.status === 'CANCELADA') {
     reservation.expiresAt = null;
   }

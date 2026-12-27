@@ -49,8 +49,8 @@ export const guestsRoutes: FastifyPluginAsyncZod = async (app) => {
       tags: ['Guests'],
       summary: 'Create a new guest manually',
       body: z.object({
-        fullName: z.string().min(2),
-        phone: z.string().min(5),
+        fullName: z.string().trim().min(2),
+        phone: z.string().trim().min(7),
         email: z.string().trim().email().optional().or(z.literal('')),
         documentType: z.string().optional().default('CC'),
         documentId: z.string().optional(),
@@ -81,8 +81,8 @@ export const guestsRoutes: FastifyPluginAsyncZod = async (app) => {
       summary: 'Update guest profile (financial stats remain server-computed)',
       params: z.object({ id: z.string().min(1) }),
       body: z.object({
-        fullName: z.string().min(2).optional(),
-        phone: z.string().min(5).optional(),
+        fullName: z.string().trim().min(2).optional(),
+        phone: z.string().trim().min(7).optional(),
         email: z.string().trim().email().optional().or(z.literal('')),
         documentType: z.string().optional(),
         documentId: z.string().optional(),
@@ -119,6 +119,13 @@ export const guestsRoutes: FastifyPluginAsyncZod = async (app) => {
     try {
       const guest = await Guest.findByPk(request.params.id);
       if (!guest) return reply.code(404).send({ error: 'Guest not found' });
+
+      const resCount = await Reservation.count({ where: { guestId: guest.id } });
+      if (resCount > 0) {
+        return reply.code(409).send({
+          error: 'No se puede eliminar este huésped porque tiene reservas registradas.',
+        });
+      }
 
       await guest.destroy();
       return reply.send({ success: true, message: 'Guest deleted' });

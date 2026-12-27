@@ -70,6 +70,7 @@ export const adminRoutes: FastifyPluginAsyncZod = async (app) => {
         Inquiry.count(),
         Inquiry.count({ where: { status: 'NUEVO' } }),
         Reservation.findAll({
+          where: { status: { [Op.ne]: 'CANCELADA' } },
           include: [
             { model: Guest, attributes: ['id', 'fullName', 'phone', 'email'] },
             { model: Property, attributes: ['id', 'name', 'imageUrl'] },
@@ -82,11 +83,14 @@ export const adminRoutes: FastifyPluginAsyncZod = async (app) => {
         }),
       ]);
 
-      // Count distinct occupied cabins (supports multi-cabin reservations, capped at totalProperties)
+      // Count distinct occupied ACTIVE cabins (supports multi-cabin reservations, capped at totalProperties)
+      const activeIds = new Set(
+        allProperties.filter((p) => p.status === 'ACTIVA').map((p) => p.id)
+      );
       const occupiedSet = new Set<string>();
       for (const r of activeTodayReservations) {
         for (const pid of parseAssignedPropertyIds(r.assignedPropertyIds, r.propertyId)) {
-          occupiedSet.add(pid);
+          if (activeIds.has(pid)) occupiedSet.add(pid);
         }
       }
       const occupiedProperties = Math.min(totalProperties, occupiedSet.size);

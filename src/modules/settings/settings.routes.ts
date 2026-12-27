@@ -52,7 +52,25 @@ export const settingsRoutes: FastifyPluginAsyncZod = async (app) => {
   }, async (request, reply) => {
     try {
       const { key } = request.params;
-      const { value } = request.body;
+      const value = request.body.value.trim();
+
+      if (key === 'min_deposit_percentage') {
+        const pct = Number(value);
+        if (!Number.isInteger(pct) || pct < 0 || pct > 100) {
+          return reply.code(400).send({ error: 'El porcentaje de anticipo debe ser un número entero entre 0 y 100.' });
+        }
+      } else if (key === 'check_in_time' || key === 'check_out_time') {
+        if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(value)) {
+          return reply.code(400).send({ error: 'La hora debe tener formato HH:MM (ej. 15:00).' });
+        }
+      } else if (key === 'whatsapp_number') {
+        const digits = value.replace(/\D/g, '');
+        if (digits.length < 7 || digits.length > 15) {
+          return reply.code(400).send({ error: 'Ingresa un número de WhatsApp válido (7 a 15 dígitos).' });
+        }
+      } else if (!value) {
+        return reply.code(400).send({ error: 'El valor no puede estar vacío.' });
+      }
 
       const setting = await SystemSetting.findOne({ where: { key } });
       if (!setting) {
