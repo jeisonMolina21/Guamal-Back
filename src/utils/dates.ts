@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { Reservation } from '../database/models/Reservation';
 import { Transaction } from 'sequelize';
+import { APP_TIMEZONE } from '../constants';
 
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -19,7 +20,7 @@ export function isValidIsoDate(value: string): boolean {
  */
 export function todayInBogota(): string {
   const formatter = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'America/Bogota',
+    timeZone: APP_TIMEZONE,
     year: 'numeric',
     month: '2-digit',
     day: '2-digit',

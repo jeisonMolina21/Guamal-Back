@@ -1,0 +1,299 @@
+================================================================================
+VILLA MCJ - DOCUMENTACION DE ENDPOINTS API REST
+================================================================================
+Base URL Local:      http://localhost:3000
+Base URL Produccion: https://api-villamcj.markivo.site
+Formato:             JSON (Content-Type: application/json)
+Autenticacion:       Header -> Authorization: Bearer <JWT>
+Roles validos:       USUARIO | RECEPCIONISTA | ADMINISTRADOR | SUPERADMIN
+Grupos de permisos:  PUBLICO (sin token)
+                     AUTH    (cualquier sesion activa valida)
+                     STAFF   (RECEPCIONISTA, ADMINISTRADOR, SUPERADMIN)
+                     ADMIN   (ADMINISTRADOR, SUPERADMIN)
+                     SUPER   (solo SUPERADMIN para otorgar/editar/eliminar SUPERADMIN)
+Zona horaria:        America/Bogota (UTC-5)
+Swagger (solo dev):  GET http://localhost:3000/docs
+
+================================================================================
+1. SALUD Y ARCHIVOS PUBLICOS (sin prefijo /api)
+================================================================================
+GET    /health
+       Acceso: PUBLICO
+       Que hace: Verifica que el backend este en linea y pueda conectarse a MariaDB.
+       Respuestas: 200 { status: "ok", db: "up", timestamp } | 503 degraded
+
+GET    /uploads/:filename
+       Acceso: PUBLICO
+       Que hace: Sirve imagenes reales subidas para las cabanas (.jpg, .jpeg, .png, .webp)
+                 con proteccion contra path traversal y Cache-Control.
+       Respuestas: 200 imagen | 400 nombre invalido | 404 no encontrada
+
+================================================================================
+2. AUTENTICACION (/api/auth)
+================================================================================
+POST   /api/auth/login
+       Acceso: PUBLICO (rate limit: 10 req/min)
+       Body:   { email, password, selectedRole? }
+       Que hace: Valida credenciales. Si la cuenta tiene 1 solo rol devuelve el JWT
+                 de sesion (24h). Si tiene varios roles devuelve requiresRoleSelection: true
+                 y selectionToken (5 min, no utilizable en endpoints protegidos).
+
+POST   /api/auth/select-role
+       Acceso: selectionToken en body o Bearer JWT de sesion activa (rate limit: 15 req/min)
+       Body:   { role, selectionToken? }
+       Que hace: Finaliza el inicio de sesion con el rol elegido o cambia el rol activo
+                 en vivo sin cerrar sesion. Emite un JWT de sesion (24h) limitado a ese rol.
+
+GET    /api/auth/me
+       Acceso: AUTH (verifyJWT)
+       Que hace: Retorna el usuario autenticado activo, su rol de sesion actual y availableRoles.
+
+================================================================================
+3. PROPIEDADES / CABANAS (/api/properties)
+================================================================================
+GET    /api/properties
+       Acceso: PUBLICO (?all=true requiere STAFF para ver cabanas inactivas/mantenimiento)
+       Query:  guests?, checkIn? (YYYY-MM-DD), checkOut? (YYYY-MM-DD), all? (true|false)
+       Que hace: Lista cabanas activas disponibles en tiempo real descontando reservas
+                 vigentes y bloqueos manuales.
+
+GET    /api/properties/availability-calendar
+       Acceso: PUBLICO (cero PII)
+       Query:  month? (YYYY-MM), months? (1..3, default 2), propertyId?
+       Que hace: Devuelve fechas totalmente ocupadas (fullyBookedDates), ocupacion parcial
+                 (partialDates) y fechas ocupadas por cabana (propertyBusyDates) para el
+                 calendario visual de reservas.
+
+GET    /api/properties/:id
+       Acceso: PUBLICO
+       Que hace: Obtiene el detalle de una cabana por su ID.
+
+POST   /api/properties
+       Acceso: ADMIN (ADMINISTRADOR, SUPERADMIN)
+       Body:   { name, description?, capacity, pricePerNight, imageUrl?, bedrooms?, bathrooms?, status? }
+       Que hace: Crea una nueva cabana en MariaDB. (201)
+
+PUT    /api/properties/:id
+       Acceso: ADMIN (ADMINISTRADOR, SUPERADMIN)
+       Body:   Campos parciales { name?, description?, capacity?, pricePerNight?, imageUrl?, bedrooms?, bathrooms?, status? }
+       Que hace: Edita datos, tarifa, capacidad, estado o imagen de una cabana existente.
+
+DELETE /api/properties/:id
+       Acceso: ADMIN (ADMINISTRADOR, SUPERADMIN)
+       Que hace: Elimina una cabana por ID.
+
+================================================================================
+4. RESERVAS (/api/reservations)
+================================================================================
+GET    /api/reservations
+       Acceso: STAFF
+       Que hace: Lista todas las reservas con huesped, cabanas, pagos y trazabilidad.
+
+GET    /api/reservations/:identifier
+       Acceso: DUAL (PUBLICO por codigo sin PII | STAFF con PII y auditLogs)
+       Que hace: Consulta una reserva por ID o codigo VMCJ-XXXXXX. Sin JWT de staff
+                 oculta datos personales del huesped y logs internos.
+
+POST   /api/reservations
+       Acceso: PUBLICO (rate limit global)
+       Body:   { propertyId? | propertyIds?, autoCombine?, packageSlug?, checkInDate, checkOutDate, guestsCount, guest: { name, email, phone, documentId?, cityOrigin? }, source?, notes? }
+       Que hace: Crea una reserva con validacion estricta de fechas (America/Bogota),
+                 bloqueos, descuentos por paquete, bloqueo transaccional anti-overbooking,
+                 expiracion temporal de 30 min (PENDIENTE) y evento webhook n8n.
+
+POST   /api/reservations/:id/cancel
+       Acceso: DUAL (Huesped debe enviar guestEmail coincidente | STAFF sin restriccion)
+       Body:   { reason?, guestEmail?, actor? }
+       Que hace: Cancela la reserva calculando automaticamente la politica de reembolso
+                 (>=72h: 100%, 24-72h: 50%, <24h: 0%), libera inventario y dispara webhook n8n.
+
+PUT    /api/reservations/:id/status
+       Acceso: STAFF
+       Body:   { status (PENDIENTE|CONFIRMADA|CHECK_IN|COMPLETADA|CANCELADA), notes? }
+       Que hace: Actualiza estado respetando la maquina de estados permitidos, sincroniza
+                 estadisticas del huesped y registra auditoria.
+
+================================================================================
+5. PAGOS Y PASARELA WOMPI (/api/payments)
+================================================================================
+GET    /api/payments/config
+       Acceso: PUBLICO
+       Que hace: Indica si Wompi esta activo (wompi|manual), clave publica (si aplica) e
+                 instrucciones publicas de transferencia (Bancolombia / Nequi / Daviplata).
+
+POST   /api/payments/checkout
+       Acceso: PUBLICO
+       Body:   { reservationId | reservationCode, mode? (deposit|full) }
+       Que hace: Inicializa el pago del anticipo o saldo total. En modo Wompi firma la
+                 integridad SHA-256; sin llaves Wompi opera en modo transferencia manual.
+
+POST   /api/payments/wompi/webhook
+       Acceso: FIRMA WOMPI (x-event-checksum verificada con WOMPI_EVENTS_SECRET)
+       Que hace: Recibe eventos transaction.updated de Wompi de forma idempotente, valida
+                 monto en centavos, confirma pago/reserva y dispara webhook n8n payment.approved.
+
+GET    /api/payments
+       Acceso: STAFF
+       Que hace: Lista todos los registros de pago persistidos en MariaDB.
+
+POST   /api/payments
+       Acceso: STAFF
+       Body:   { reservationId, amount, method?, status?, transactionId?, receiptUrl? }
+       Que hace: Registra un pago manual (transferencia, efectivo, etc.) y sincroniza saldo y
+                 estado de la reserva.
+
+PUT    /api/payments/:id/status
+       Acceso: STAFF
+       Body:   { status (PENDIENTE|APROBADO|RECHAZADO|REEMBOLSADO) }
+       Que hace: Actualiza el estado de un pago, recalcula saldo/reserva y dispara n8n si pasa
+                 a APROBADO.
+
+POST   /api/payments/:id/refund
+       Acceso: STAFF
+       Body:   { reason? }
+       Que hace: Marca un pago APROBADO como REEMBOLSADO, audita y sincroniza el saldo de la reserva.
+
+================================================================================
+6. BLOQUEOS DE DISPONIBILIDAD (/api/blocks)
+================================================================================
+GET    /api/blocks
+       Acceso: STAFF
+       Query:  propertyId?
+       Que hace: Lista bloqueos manuales por cabana (mantenimiento, uso propietario, evento).
+
+POST   /api/blocks
+       Acceso: STAFF
+       Body:   { propertyId, startDate, endDate, type (MANTENIMIENTO|BLOQUEO_ADMIN|EVENTO), reason? }
+       Que hace: Bloquea un rango de fechas para una cabana impidiendo nuevas reservas.
+
+DELETE /api/blocks/:id
+       Acceso: STAFF
+       Que hace: Elimina un bloqueo manual liberando las fechas.
+
+================================================================================
+7. HUESPEDES (/api/guests)
+================================================================================
+GET    /api/guests
+       Acceso: STAFF
+       Que hace: Lista todos los huespedes con su historial de reservas.
+
+GET    /api/guests/:id
+       Acceso: STAFF
+       Que hace: Obtiene el perfil de un huesped por ID.
+
+POST   /api/guests
+       Acceso: STAFF
+       Body:   { fullName, email?, phone, documentType?, documentId?, cityOrigin?, notes? }
+       Que hace: Registra manualmente un huesped.
+
+PUT    /api/guests/:id
+       Acceso: STAFF
+       Que hace: Actualiza datos de contacto o notas (los totales financieros los calcula el servidor).
+
+DELETE /api/guests/:id
+       Acceso: STAFF
+       Que hace: Elimina un registro de huesped por ID.
+
+================================================================================
+8. CONSULTAS / PROSPECTOS CRM (/api/inquiries)
+================================================================================
+GET    /api/inquiries
+       Acceso: STAFF
+       Que hace: Lista consultas y prospectos capturados desde web o widget de WhatsApp.
+
+POST   /api/inquiries
+       Acceso: PUBLICO
+       Body:   { fullName, email?, phone?, channel?, desiredDates?, guestsCount?, message? }
+       Que hace: Registra un nuevo lead o consulta publica en el CRM.
+
+PUT    /api/inquiries/:id
+       Acceso: STAFF
+       Body:   { status?, notes? }
+       Que hace: Actualiza el estado o notas de seguimiento de un prospecto.
+
+================================================================================
+9. PAQUETES Y PROMOCIONES (/api/packages)
+================================================================================
+GET    /api/packages
+       Acceso: PUBLICO (?all=true requiere STAFF)
+       Que hace: Lista paquetes/promociones activos aplicables en reservas.
+
+GET    /api/packages/:identifier
+       Acceso: PUBLICO
+       Que hace: Obtiene un paquete activo por slug o ID.
+
+POST   /api/packages
+       Acceso: ADMIN
+       Body:   { title, slug, description?, discountPercentage, minNights?, minGuests?, startDate?, endDate?, isActive? }
+       Que hace: Crea un paquete o codigo promocional.
+
+PUT    /api/packages/:id
+       Acceso: ADMIN
+       Que hace: Edita o activa/desactiva un paquete existente.
+
+================================================================================
+10. CONFIGURACION GLOBAL (/api/settings)
+================================================================================
+GET    /api/settings/public
+       Acceso: PUBLICO
+       Que hace: Devuelve un diccionario con las claves publicas (whatsapp_number,
+                 whatsapp_welcome_msg, hostal_address, check_in_time, check_out_time,
+                 min_deposit_percentage). Fuente unica de WhatsApp y ubicacion en la web.
+
+GET    /api/settings
+       Acceso: ADMIN
+       Que hace: Lista todas las configuraciones del sistema (incluidas privadas de bancos).
+
+PUT    /api/settings/:key
+       Acceso: ADMIN
+       Body:   { value }
+       Que hace: Actualiza el valor de una clave de configuracion (ej. whatsapp_number o hostal_address).
+
+================================================================================
+11. USUARIOS Y EQUIPO (/api/users)
+================================================================================
+GET    /api/users
+       Acceso: ADMIN
+       Que hace: Lista todas las cuentas de usuarios/staff (nunca devuelve passwordHash).
+
+POST   /api/users
+       Acceso: ADMIN (otorgar SUPERADMIN requiere SUPERADMIN)
+       Body:   { name, email, password (min 8), role?, availableRoles? }
+       Que hace: Crea un nuevo usuario con uno o varios roles seleccionables.
+
+PUT    /api/users/:id
+       Acceso: ADMIN (modificar/otorgar SUPERADMIN requiere SUPERADMIN)
+       Body:   { name?, email?, password? (min 8), role?, availableRoles? }
+       Que hace: Edita perfil, roles permitidos y opcionalmente restablece contrasena.
+
+PUT    /api/users/:id/role
+       Acceso: ADMIN (modificar/otorgar SUPERADMIN requiere SUPERADMIN)
+       Body:   { role?, availableRoles? }
+       Que hace: Actualiza el rol o lista de roles del usuario. Impide quitarse el rol activo propio.
+
+PUT    /api/users/:id/status
+       Acceso: ADMIN (modificar SUPERADMIN requiere SUPERADMIN)
+       Body:   { isActive: boolean }
+       Que hace: Activa o desactiva una cuenta. Impide desactivarse a si mismo.
+
+DELETE /api/users/:id
+       Acceso: ADMIN (eliminar SUPERADMIN requiere SUPERADMIN)
+       Que hace: Elimina una cuenta. Impide eliminarse a si mismo.
+
+================================================================================
+12. DASHBOARD ADMINISTRATIVO (/api/admin)
+================================================================================
+GET    /api/admin/dashboard
+       Acceso: STAFF
+       Que hace: Retorna metricas agregadas reales (ingresos, ocupacion, llegadas recientes
+                 y tendencia de facturacion).
+
+================================================================================
+13. CARGA DE IMAGENES (/api/upload)
+================================================================================
+POST   /api/upload
+       Acceso: ADMIN
+       Body:   { filename, data (base64 JPEG/PNG/WEBP, max 2 MB), houseName? }
+       Que hace: Verifica magic bytes reales del archivo, lo guarda en UPLOAD_DIR y retorna
+                 { success: true, url: "/uploads/<slug>.<ext>", filename }.
+================================================================================

@@ -6,6 +6,7 @@ import { Inquiry } from './models/Inquiry';
 import { Guest } from './models/Guest';
 import { Reservation } from './models/Reservation';
 import { User } from './models/User';
+import { BRAND_NAME, DEFAULT_LOCATION } from '../constants';
 import bcrypt from 'bcryptjs';
 
 export async function runSeed() {
@@ -142,7 +143,7 @@ export async function runSeed() {
         },
         {
           key: 'whatsapp_welcome_msg',
-          value: 'Hola, quisiera asesoría para reservar en Guamal Mini Barrio.',
+          value: `Hola, quisiera asesoría para reservar en ${BRAND_NAME}.`,
           category: 'CONTACTO',
           label: 'Mensaje Predeterminado de WhatsApp',
           description: 'Texto que se carga automáticamente al abrir el chat',
@@ -190,7 +191,7 @@ export async function runSeed() {
         },
         {
           key: 'hostal_address',
-          value: 'Sector Campestre Vía Humadea, Guamal, Meta, Colombia',
+          value: DEFAULT_LOCATION,
           category: 'GENERAL',
           label: 'Dirección Física',
           description: 'Ubicación física del predio campestre',

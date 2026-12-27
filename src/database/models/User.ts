@@ -1,14 +1,7 @@
 import { Table, Column, Model, DataType } from 'sequelize-typescript';
+import { ALL_USER_ROLES, ROLE_PRIORITY, type UserRole } from '../../constants';
 
-export const ALL_USER_ROLES = ['USUARIO', 'RECEPCIONISTA', 'ADMINISTRADOR', 'SUPERADMIN'] as const;
-export type UserRole = (typeof ALL_USER_ROLES)[number];
-
-const ROLE_PRIORITY: Record<UserRole, number> = {
-  SUPERADMIN: 4,
-  ADMINISTRADOR: 3,
-  RECEPCIONISTA: 2,
-  USUARIO: 1,
-};
+export { ALL_USER_ROLES, type UserRole };
 
 export function normalizeRoleList(roles: readonly string[]): UserRole[] {
   const seen = new Set<UserRole>();

@@ -1,3 +1,5 @@
+import fs from 'fs';
+import path from 'path';
 import fastify from 'fastify';
 import cors from '@fastify/cors';
 import jwt from '@fastify/jwt';
@@ -124,6 +126,37 @@ export async function buildApp() {
       return { status: 'ok', db: 'up', timestamp: new Date().toISOString() };
     } catch {
       return reply.code(503).send({ status: 'degraded', db: 'down', timestamp: new Date().toISOString() });
+    }
+  });
+
+  // Safe static serving for uploaded cabin images (/uploads/:filename)
+  const UPLOAD_MIME: Record<string, string> = {
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.png': 'image/png',
+    '.webp': 'image/webp',
+  };
+  app.get('/uploads/:filename', async (request, reply) => {
+    const rawName = String((request.params as { filename?: string }).filename || '');
+    if (!/^[a-z0-9][a-z0-9._-]{0,120}\.(jpg|jpeg|png|webp)$/i.test(rawName)) {
+      return reply.code(400).send({ error: 'Nombre de archivo inválido.' });
+    }
+    const baseDir = env.UPLOAD_DIR.trim()
+      ? path.resolve(env.UPLOAD_DIR.trim())
+      : path.resolve(process.cwd(), '../Front/public/uploads');
+    const resolved = path.resolve(baseDir, rawName);
+    if (!resolved.startsWith(baseDir + path.sep)) {
+      return reply.code(403).send({ error: 'Acceso denegado.' });
+    }
+    try {
+      const stat = await fs.promises.stat(resolved);
+      if (!stat.isFile()) return reply.code(404).send({ error: 'Imagen no encontrada.' });
+      const ext = path.extname(rawName).toLowerCase();
+      reply.header('Content-Type', UPLOAD_MIME[ext] || 'application/octet-stream');
+      reply.header('Cache-Control', 'public, max-age=86400');
+      return reply.send(fs.createReadStream(resolved));
+    } catch {
+      return reply.code(404).send({ error: 'Imagen no encontrada.' });
     }
   });
 

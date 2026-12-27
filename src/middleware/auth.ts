@@ -1,8 +1,8 @@
 import { FastifyRequest, FastifyReply } from 'fastify';
 import { User, parseAvailableRoles, type UserRole } from '../database/models/User';
+import { ADMIN_ROLES, STAFF_ROLES } from '../constants';
 
-export const STAFF_ROLES = ['SUPERADMIN', 'ADMINISTRADOR', 'RECEPCIONISTA'] as const;
-export const ADMIN_ROLES = ['SUPERADMIN', 'ADMINISTRADOR'] as const;
+export { STAFF_ROLES, ADMIN_ROLES };
 
 async function verifyActiveUser(request: FastifyRequest): Promise<User | null> {
   await request.jwtVerify();
