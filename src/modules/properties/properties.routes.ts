@@ -4,7 +4,7 @@ import { Property } from '../../database/models/Property';
 import { Reservation } from '../../database/models/Reservation';
 import { AvailabilityBlock } from '../../database/models/AvailabilityBlock';
 import { Op } from 'sequelize';
-import { isValidIsoDate, parseAssignedPropertyIds } from '../../utils/dates';
+import { addDaysIso, isValidIsoDate, parseAssignedPropertyIds, todayInBogota } from '../../utils/dates';
 import { ADMIN_ROLES, isActiveStaffRequest, requireRole } from '../../middleware/auth';
 
 export const propertiesRoutes: FastifyPluginAsyncZod = async (app) => {
@@ -98,6 +98,132 @@ export const propertiesRoutes: FastifyPluginAsyncZod = async (app) => {
         where: whereClause,
         order: [['capacity', 'ASC']],
       });
+    } catch (error) {
+      request.log.error(error);
+      return reply.code(500).send({ error: 'Internal Server Error' });
+    }
+  });
+
+  // Public visual availability calendar (zero PII — only occupied/blocked night counts)
+  app.get('/availability-calendar', {
+    schema: {
+      tags: ['Properties'],
+      summary: 'Get occupied and blocked dates for visual calendar picker (no PII)',
+      querystring: z.object({
+        month: z.string().regex(/^\d{4}-\d{2}$/).optional(),
+        months: z.coerce.number().int().min(1).max(3).optional().default(2),
+        propertyId: z.string().min(1).optional(),
+      }),
+    },
+  }, async (request, reply) => {
+    try {
+      const today = todayInBogota();
+      const monthParam = request.query.month || today.slice(0, 7);
+      const [yearStr, mStr] = monthParam.split('-');
+      const year = Number(yearStr);
+      const monthIdx = Number(mStr) - 1;
+      if (!Number.isInteger(year) || !Number.isInteger(monthIdx) || monthIdx < 0 || monthIdx > 11) {
+        return reply.code(400).send({ error: 'Mes inválido. Usa formato YYYY-MM.' });
+      }
+
+      const startUtc = new Date(Date.UTC(year, monthIdx, 1));
+      const endUtc = new Date(Date.UTC(year, monthIdx + request.query.months, 1));
+      const from = startUtc.toISOString().slice(0, 10);
+      const to = endUtc.toISOString().slice(0, 10);
+
+      const activeProperties = await Property.findAll({
+        where: { status: 'ACTIVA' },
+        attributes: ['id'],
+      });
+      const activeIds = new Set(activeProperties.map((p) => p.id));
+      const totalActiveProperties = activeIds.size;
+
+      const now = new Date();
+      const [reservations, blocks] = await Promise.all([
+        Reservation.findAll({
+          where: {
+            [Op.and]: [
+              { checkIn: { [Op.lt]: to } },
+              { checkOut: { [Op.gt]: from } },
+              {
+                [Op.or]: [
+                  { status: { [Op.in]: ['CONFIRMADA', 'CHECK_IN'] } },
+                  {
+                    status: 'PENDIENTE',
+                    [Op.or]: [{ expiresAt: { [Op.gt]: now } }, { expiresAt: null }],
+                  },
+                ],
+              },
+            ],
+          },
+          attributes: ['propertyId', 'assignedPropertyIds', 'checkIn', 'checkOut'],
+        }),
+        AvailabilityBlock.findAll({
+          where: {
+            startDate: { [Op.lt]: to },
+            endDate: { [Op.gt]: from },
+          },
+          attributes: ['propertyId', 'startDate', 'endDate'],
+        }),
+      ]);
+
+      const busyByDate = new Map<string, Set<string>>();
+      const markRange = (pid: string, rawStart: string, rawEnd: string) => {
+        if (!activeIds.has(pid)) return;
+        const start = rawStart < from ? from : rawStart;
+        const end = rawEnd > to ? to : rawEnd;
+        let cursor = start;
+        let guard = 0;
+        while (cursor < end && guard < 120) {
+          let set = busyByDate.get(cursor);
+          if (!set) {
+            set = new Set();
+            busyByDate.set(cursor, set);
+          }
+          set.add(pid);
+          cursor = addDaysIso(cursor, 1);
+          guard++;
+        }
+      };
+
+      for (const r of reservations) {
+        const ci = String(r.checkIn).slice(0, 10);
+        const co = String(r.checkOut).slice(0, 10);
+        for (const pid of parseAssignedPropertyIds(r.assignedPropertyIds, r.propertyId)) {
+          markRange(pid, ci, co);
+        }
+      }
+      for (const b of blocks) {
+        markRange(b.propertyId, String(b.startDate).slice(0, 10), String(b.endDate).slice(0, 10));
+      }
+
+      const fullyBookedDates: string[] = [];
+      const partialDates: Record<string, number> = {};
+      const propertyBusyDates: string[] = [];
+      const filterPid = request.query.propertyId;
+
+      for (const [date, set] of busyByDate.entries()) {
+        if (filterPid && set.has(filterPid)) {
+          propertyBusyDates.push(date);
+        }
+        if (totalActiveProperties > 0 && set.size >= totalActiveProperties) {
+          fullyBookedDates.push(date);
+        } else if (set.size > 0) {
+          partialDates[date] = set.size;
+        }
+      }
+
+      fullyBookedDates.sort();
+      propertyBusyDates.sort();
+
+      return {
+        from,
+        to,
+        totalActiveProperties,
+        fullyBookedDates,
+        partialDates,
+        ...(filterPid ? { propertyId: filterPid, propertyBusyDates } : {}),
+      };
     } catch (error) {
       request.log.error(error);
       return reply.code(500).send({ error: 'Internal Server Error' });

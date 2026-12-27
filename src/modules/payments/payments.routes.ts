@@ -18,6 +18,7 @@ import {
   verifyWompiWebhookChecksum,
 } from './wompi.service';
 import { requireRole, STAFF_ROLES } from '../../middleware/auth';
+import { emitN8nEvent } from '../../utils/n8nWebhook';
 
 export const paymentsRoutes: FastifyPluginAsyncZod = async (app) => {
   // Public payment gateway configuration (safe keys only — never secrets)
@@ -270,12 +271,30 @@ export const paymentsRoutes: FastifyPluginAsyncZod = async (app) => {
           t
         );
 
-        await syncReservationAndGuestFinancials(payment.reservationId, t);
-        return { processed: true, status: nextStatus };
+        const syncedRes = await syncReservationAndGuestFinancials(payment.reservationId, t);
+        return {
+          processed: true,
+          status: nextStatus,
+          paymentId: payment.id,
+          amount: payment.amount,
+          reservationId: payment.reservationId,
+          reservationCode: syncedRes?.reservationCode || null,
+          method: payment.method,
+        };
       });
 
       if ('mismatch' in outcome && outcome.mismatch) {
         return reply.code(400).send({ error: 'Transaction amount mismatch' });
+      }
+      if ('processed' in outcome && outcome.processed && outcome.status === 'APROBADO') {
+        emitN8nEvent('payment.approved', {
+          paymentId: outcome.paymentId,
+          reservationId: outcome.reservationId,
+          reservationCode: outcome.reservationCode,
+          amount: outcome.amount,
+          method: outcome.method,
+          source: 'WOMPI_WEBHOOK',
+        });
       }
       return reply.code(200).send({ received: true, ...outcome });
     } catch (error) {
@@ -467,14 +486,24 @@ export const paymentsRoutes: FastifyPluginAsyncZod = async (app) => {
           t
         );
 
-        await syncReservationAndGuestFinancials(payment.reservationId, t);
-        return payment;
+        const syncedRes = await syncReservationAndGuestFinancials(payment.reservationId, t);
+        return { payment, prevStatus, reservationCode: syncedRes?.reservationCode || null };
       });
 
       if (!updated) {
         return reply.code(404).send({ error: 'Payment not found' });
       }
-      return reply.send(updated);
+      if (updated.prevStatus !== 'APROBADO' && updated.payment.status === 'APROBADO') {
+        emitN8nEvent('payment.approved', {
+          paymentId: updated.payment.id,
+          reservationId: updated.payment.reservationId,
+          reservationCode: updated.reservationCode,
+          amount: updated.payment.amount,
+          method: updated.payment.method,
+          source: 'ADMIN',
+        });
+      }
+      return reply.send(updated.payment);
     } catch (error) {
       request.log.error(error);
       return reply.code(500).send({ error: 'Error updating payment status' });

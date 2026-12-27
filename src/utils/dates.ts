@@ -28,6 +28,15 @@ export function todayInBogota(): string {
 }
 
 /**
+ * Adds an integer number of days to a valid YYYY-MM-DD date in UTC.
+ */
+export function addDaysIso(isoDate: string, days: number): string {
+  const [y, m, d] = isoDate.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + days));
+  return dt.toISOString().slice(0, 10);
+}
+
+/**
  * Integer number of nights between two valid YYYY-MM-DD dates.
  */
 export function diffNights(checkIn: string, checkOut: string): number {

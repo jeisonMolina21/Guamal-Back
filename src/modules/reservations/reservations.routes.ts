@@ -24,6 +24,8 @@ import {
   logReservationEvent,
 } from '../../utils/reservationLifecycle';
 import { isActiveStaffRequest, requireRole, STAFF_ROLES } from '../../middleware/auth';
+import { emitN8nEvent } from '../../utils/n8nWebhook';
+import { env } from '../../config/env';
 
 export const reservationsRoutes: FastifyPluginAsyncZod = async (app) => {
   app.get('/', {
@@ -474,6 +476,23 @@ export const reservationsRoutes: FastifyPluginAsyncZod = async (app) => {
         }
       );
 
+      emitN8nEvent('reservation.created', {
+        reservationId: result.newReservation.id,
+        reservationCode: result.newReservation.reservationCode,
+        status: result.newReservation.status,
+        checkIn: checkInStr,
+        checkOut: checkOutStr,
+        nights: diffNights(checkInStr, checkOutStr),
+        guestsCount,
+        totalPrice: result.newReservation.totalPrice,
+        depositRequired: result.newReservation.depositRequired,
+        assignedHouses: result.assignedHouses,
+        guestName: guest.name,
+        guestEmail: guest.email.trim().toLowerCase(),
+        guestPhone: guest.phone,
+        manageUrl: `${env.PUBLIC_SITE_URL}/reservar/mi-reserva?code=${encodeURIComponent(result.newReservation.reservationCode || '')}`,
+      });
+
       return reply.code(201).send({
         success: true,
         message: 'Reserva creada exitosamente',
@@ -585,6 +604,18 @@ export const reservationsRoutes: FastifyPluginAsyncZod = async (app) => {
 
       if ('error' in outcome && outcome.error) {
         return reply.code(outcome.error.code).send({ success: false, error: outcome.error.message });
+      }
+
+      if (outcome.reservation) {
+        emitN8nEvent('reservation.cancelled', {
+          reservationId: outcome.reservation.id,
+          reservationCode: outcome.reservation.reservationCode,
+          status: outcome.reservation.status,
+          actor,
+          reason: reason || null,
+          refundPercent: outcome.policy?.refundPercent ?? 0,
+          refundAmount: outcome.policy?.refundAmount ?? 0,
+        });
       }
 
       return reply.send({ success: true, ...outcome });
