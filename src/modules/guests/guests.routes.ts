@@ -2,20 +2,21 @@ import { FastifyPluginAsyncZod } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import { Guest } from '../../database/models/Guest';
 import { Reservation } from '../../database/models/Reservation';
+import { requireRole, STAFF_ROLES } from '../../middleware/auth';
 
 export const guestsRoutes: FastifyPluginAsyncZod = async (app) => {
   app.get('/', {
+    preHandler: [requireRole(STAFF_ROLES)],
     schema: {
       tags: ['Guests'],
       summary: 'Get all guests with their reservations',
-    }
+    },
   }, async (request, reply) => {
     try {
-      const guests = await Guest.findAll({
+      return await Guest.findAll({
         include: [{ model: Reservation }],
-        order: [['createdAt', 'DESC']]
+        order: [['createdAt', 'DESC']],
       });
-      return guests;
     } catch (error) {
       request.log.error(error);
       return reply.code(500).send({ error: 'Internal Server Error' });
@@ -23,24 +24,18 @@ export const guestsRoutes: FastifyPluginAsyncZod = async (app) => {
   });
 
   app.get('/:id', {
+    preHandler: [requireRole(STAFF_ROLES)],
     schema: {
       tags: ['Guests'],
       summary: 'Get guest by ID',
-      params: z.object({
-        id: z.string().uuid()
-      })
-    }
+      params: z.object({ id: z.string().min(1) }),
+    },
   }, async (request, reply) => {
     try {
-      const { id } = request.params;
-      const guest = await Guest.findByPk(id, {
-        include: [{ model: Reservation }]
+      const guest = await Guest.findByPk(request.params.id, {
+        include: [{ model: Reservation }],
       });
-      
-      if (!guest) {
-        return reply.code(404).send({ error: 'Guest not found' });
-      }
-
+      if (!guest) return reply.code(404).send({ error: 'Guest not found' });
       return guest;
     } catch (error) {
       request.log.error(error);
@@ -48,25 +43,30 @@ export const guestsRoutes: FastifyPluginAsyncZod = async (app) => {
     }
   });
 
-  // CREATE GUEST (Admin)
   app.post('/', {
+    preHandler: [requireRole(STAFF_ROLES)],
     schema: {
       tags: ['Guests'],
       summary: 'Create a new guest manually',
       body: z.object({
         fullName: z.string().min(2),
         phone: z.string().min(5),
-        email: z.string().email().optional().or(z.literal('')),
+        email: z.string().trim().email().optional().or(z.literal('')),
         documentType: z.string().optional().default('CC'),
         documentId: z.string().optional(),
         cityOrigin: z.string().optional(),
         notes: z.string().optional(),
-        customerTag: z.string().optional().default('NUEVO')
-      })
-    }
+        customerTag: z.string().optional().default('NUEVO'),
+      }),
+    },
   }, async (request, reply) => {
     try {
-      const guest = await Guest.create(request.body);
+      const guest = await Guest.create({
+        ...request.body,
+        email: request.body.email ? request.body.email.toLowerCase().trim() : null,
+        totalStays: 0,
+        totalSpent: 0,
+      });
       return reply.code(201).send(guest);
     } catch (error) {
       request.log.error(error);
@@ -74,37 +74,33 @@ export const guestsRoutes: FastifyPluginAsyncZod = async (app) => {
     }
   });
 
-  // UPDATE GUEST (Admin)
   app.put('/:id', {
+    preHandler: [requireRole(STAFF_ROLES)],
     schema: {
       tags: ['Guests'],
-      summary: 'Update guest by ID',
-      params: z.object({
-        id: z.string().uuid()
-      }),
+      summary: 'Update guest profile (financial stats remain server-computed)',
+      params: z.object({ id: z.string().min(1) }),
       body: z.object({
-        fullName: z.string().optional(),
-        phone: z.string().optional(),
-        email: z.string().email().optional().or(z.literal('')),
+        fullName: z.string().min(2).optional(),
+        phone: z.string().min(5).optional(),
+        email: z.string().trim().email().optional().or(z.literal('')),
         documentType: z.string().optional(),
         documentId: z.string().optional(),
         cityOrigin: z.string().optional(),
         customerTag: z.string().optional(),
         notes: z.string().optional(),
-        totalStays: z.coerce.number().optional(),
-        totalSpent: z.coerce.number().optional()
-      })
-    }
+      }),
+    },
   }, async (request, reply) => {
     try {
-      const { id } = request.params;
-      const guest = await Guest.findByPk(id);
+      const guest = await Guest.findByPk(request.params.id);
+      if (!guest) return reply.code(404).send({ error: 'Guest not found' });
 
-      if (!guest) {
-        return reply.code(404).send({ error: 'Guest not found' });
+      const payload: any = { ...request.body };
+      if (payload.email !== undefined) {
+        payload.email = payload.email ? payload.email.toLowerCase().trim() : null;
       }
-
-      await guest.update(request.body);
+      await guest.update(payload);
       return reply.send(guest);
     } catch (error) {
       request.log.error(error);
@@ -112,23 +108,17 @@ export const guestsRoutes: FastifyPluginAsyncZod = async (app) => {
     }
   });
 
-  // DELETE GUEST (Admin)
   app.delete('/:id', {
+    preHandler: [requireRole(STAFF_ROLES)],
     schema: {
       tags: ['Guests'],
       summary: 'Delete guest by ID',
-      params: z.object({
-        id: z.string().uuid()
-      })
-    }
+      params: z.object({ id: z.string().min(1) }),
+    },
   }, async (request, reply) => {
     try {
-      const { id } = request.params;
-      const guest = await Guest.findByPk(id);
-
-      if (!guest) {
-        return reply.code(404).send({ error: 'Guest not found' });
-      }
+      const guest = await Guest.findByPk(request.params.id);
+      if (!guest) return reply.code(404).send({ error: 'Guest not found' });
 
       await guest.destroy();
       return reply.send({ success: true, message: 'Guest deleted' });
@@ -138,4 +128,3 @@ export const guestsRoutes: FastifyPluginAsyncZod = async (app) => {
     }
   });
 };
-

@@ -1,6 +1,40 @@
 import { Table, Column, Model, DataType } from 'sequelize-typescript';
 
-export type UserRole = 'USUARIO' | 'RECEPCIONISTA' | 'ADMINISTRADOR' | 'SUPERADMIN';
+export const ALL_USER_ROLES = ['USUARIO', 'RECEPCIONISTA', 'ADMINISTRADOR', 'SUPERADMIN'] as const;
+export type UserRole = (typeof ALL_USER_ROLES)[number];
+
+const ROLE_PRIORITY: Record<UserRole, number> = {
+  SUPERADMIN: 4,
+  ADMINISTRADOR: 3,
+  RECEPCIONISTA: 2,
+  USUARIO: 1,
+};
+
+export function normalizeRoleList(roles: readonly string[]): UserRole[] {
+  const seen = new Set<UserRole>();
+  for (const raw of roles) {
+    const upper = String(raw).trim().toUpperCase() as UserRole;
+    if ((ALL_USER_ROLES as readonly string[]).includes(upper)) {
+      seen.add(upper);
+    }
+  }
+  return Array.from(seen).sort((a, b) => ROLE_PRIORITY[b] - ROLE_PRIORITY[a]);
+}
+
+export function parseAvailableRoles(user: { role: UserRole; availableRoles?: string | null }): UserRole[] {
+  if (user.availableRoles) {
+    try {
+      const parsed = JSON.parse(user.availableRoles);
+      if (Array.isArray(parsed)) {
+        const clean = normalizeRoleList(parsed);
+        if (clean.length > 0) return clean;
+      }
+    } catch {
+      // Fallback to primary role when column is malformed
+    }
+  }
+  return [user.role];
+}
 
 @Table({
   tableName: 'users',
@@ -39,6 +73,12 @@ export class User extends Model {
     allowNull: false,
   })
   declare role: UserRole;
+
+  @Column({
+    type: DataType.TEXT,
+    allowNull: true,
+  })
+  declare availableRoles: string | null;
 
   @Column({
     type: DataType.BOOLEAN,

@@ -51,7 +51,7 @@ export class Guest extends Model {
 
   @Column({
     type: DataType.INTEGER,
-    defaultValue: 1,
+    defaultValue: 0,
   })
   declare totalStays: number;
 

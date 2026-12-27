@@ -1,114 +1,480 @@
+import crypto from 'crypto';
 import { FastifyPluginAsyncZod } from 'fastify-type-provider-zod';
 import { z } from 'zod';
+import { sequelize } from '../../database/sequelize';
 import { Payment } from '../../database/models/Payment';
 import { Reservation } from '../../database/models/Reservation';
 import { Guest } from '../../database/models/Guest';
 import { Property } from '../../database/models/Property';
+import { SystemSetting } from '../../database/models/SystemSetting';
+import { env } from '../../config/env';
+import { syncReservationAndGuestFinancials } from '../../utils/reservationLedger';
+import { logReservationEvent } from '../../utils/reservationLifecycle';
+import {
+  buildWompiCheckoutPayload,
+  isWompiConfigured,
+  mapWompiPaymentMethod,
+  mapWompiTransactionStatus,
+  verifyWompiWebhookChecksum,
+} from './wompi.service';
+import { requireRole, STAFF_ROLES } from '../../middleware/auth';
 
 export const paymentsRoutes: FastifyPluginAsyncZod = async (app) => {
-  // GET ALL PAYMENTS (Admin)
-  app.get('/', {
+  // Public payment gateway configuration (safe keys only — never secrets)
+  app.get('/config', {
     schema: {
       tags: ['Payments'],
-      summary: 'Get all payments and deposit records',
-    }
+      summary: 'Get active payment gateway mode and public transfer instructions',
+    },
+  }, async () => {
+    const wompiEnabled = isWompiConfigured();
+    const bankSettings = await SystemSetting.findAll({
+      where: { key: ['payment_bancolombia', 'payment_nequi_daviplata'] },
+    });
+    const map = new Map(bankSettings.map((s) => [s.key, s.value]));
+
+    return {
+      gateway: wompiEnabled ? 'wompi' : 'manual',
+      wompiEnv: wompiEnabled ? env.WOMPI_ENV : null,
+      publicKey: wompiEnabled ? env.WOMPI_PUBLIC_KEY.trim() : null,
+      bankTransfer: {
+        bancolombia: map.get('payment_bancolombia') || null,
+        nequiDaviplata: map.get('payment_nequi_daviplata') || null,
+      },
+    };
+  });
+
+  // Create server-priced checkout session (Wompi signed redirect OR manual transfer reference)
+  app.post('/checkout', {
+    config: {
+      rateLimit: { max: 20, timeWindow: '1 minute' },
+    },
+    schema: {
+      tags: ['Payments'],
+      summary: 'Initialize payment checkout for a reservation (deposit or full balance)',
+      body: z.object({
+        reservationId: z.string(),
+        paymentOption: z.enum(['DEPOSIT', 'FULL']).default('DEPOSIT'),
+      }),
+    },
   }, async (request, reply) => {
     try {
-      // 1. Fetch payments from payments table
-      const payments = await Payment.findAll({
+      const { reservationId, paymentOption } = request.body;
+
+      const outcome = await sequelize.transaction(async (t) => {
+        const include = [{ model: Guest }];
+        let reservation = await Reservation.findByPk(reservationId, {
+          include,
+          transaction: t,
+          lock: t.LOCK.UPDATE,
+        });
+        if (!reservation) {
+          reservation = await Reservation.findOne({
+            where: { reservationCode: reservationId },
+            include,
+            transaction: t,
+            lock: t.LOCK.UPDATE,
+          });
+        }
+        if (!reservation) {
+          return { error: { code: 404, message: 'Reserva no encontrada.' } };
+        }
+        if (reservation.status === 'CANCELADA') {
+          return { error: { code: 409, message: 'Esta reserva ya fue cancelada.' } };
+        }
+        if (
+          reservation.status === 'PENDIENTE' &&
+          reservation.expiresAt &&
+          new Date(reservation.expiresAt).getTime() < Date.now()
+        ) {
+          return { error: { code: 409, message: 'El tiempo de reserva expiró. Crea una nueva solicitud.' } };
+        }
+
+        const approvedPaid =
+          (await Payment.sum('amount', {
+            where: { reservationId: reservation.id, status: 'APROBADO' },
+            transaction: t,
+          })) || 0;
+
+        const remainingBalance = Math.max(0, Math.round(Number(reservation.totalPrice) - approvedPaid));
+        if (remainingBalance <= 0) {
+          return { error: { code: 409, message: 'Esta reserva ya está pagada en su totalidad.' } };
+        }
+
+        const requiredDepositRemaining = Math.max(
+          0,
+          Math.round(Number(reservation.depositRequired || reservation.totalPrice * 0.5) - approvedPaid)
+        );
+        const amount =
+          paymentOption === 'FULL' || requiredDepositRemaining <= 0
+            ? remainingBalance
+            : requiredDepositRemaining;
+
+        const suffix = crypto.randomBytes(3).toString('hex').toUpperCase();
+        const reference = `${reservation.reservationCode}-${suffix}`;
+        const wompiEnabled = isWompiConfigured();
+
+        const payment = await Payment.create(
+          {
+            reservationId: reservation.id,
+            amount,
+            method: wompiEnabled ? 'WOMPI' : 'TRANSFERENCIA',
+            status: 'PENDIENTE',
+            transactionId: reference,
+          },
+          { transaction: t }
+        );
+
+        await logReservationEvent(
+          {
+            reservationId: reservation.id,
+            action: 'PAYMENT_CHECKOUT_CREATED',
+            fromStatus: reservation.status,
+            toStatus: reservation.status,
+            actor: 'GUEST',
+            metadata: { paymentId: payment.id, reference, amount, paymentOption, gateway: wompiEnabled ? 'wompi' : 'manual' },
+          },
+          t
+        );
+
+        if (wompiEnabled) {
+          const expirationTime = reservation.expiresAt
+            ? new Date(reservation.expiresAt).toISOString()
+            : undefined;
+          const wompi = buildWompiCheckoutPayload({
+            reference,
+            amountCop: amount,
+            reservationCode: reservation.reservationCode,
+            customerEmail: reservation.guest?.email,
+            customerName: reservation.guest?.fullName,
+            customerPhone: reservation.guest?.phone,
+            expirationTime,
+          });
+          return {
+            gateway: 'wompi',
+            paymentId: payment.id,
+            amount,
+            ...wompi,
+          };
+        }
+
+        const bankSettings = await SystemSetting.findAll({
+          where: { key: ['payment_bancolombia', 'payment_nequi_daviplata'] },
+          transaction: t,
+        });
+        const map = new Map(bankSettings.map((s) => [s.key, s.value]));
+
+        return {
+          gateway: 'manual',
+          paymentId: payment.id,
+          reference,
+          amount,
+          currency: 'COP',
+          bankTransfer: {
+            bancolombia: map.get('payment_bancolombia') || null,
+            nequiDaviplata: map.get('payment_nequi_daviplata') || null,
+          },
+        };
+      });
+
+      if ('error' in outcome && outcome.error) {
+        return reply.code(outcome.error.code).send({ success: false, error: outcome.error.message });
+      }
+      return reply.code(201).send({ success: true, ...outcome });
+    } catch (error) {
+      request.log.error(error);
+      return reply.code(500).send({ error: 'Error al iniciar el pago.' });
+    }
+  });
+
+  // Signed, idempotent Wompi webhook receiver
+  app.post('/wompi/webhook', {
+    schema: {
+      tags: ['Payments'],
+      summary: 'Receive and verify signed Wompi webhook events',
+    },
+  }, async (request, reply) => {
+    if (!isWompiConfigured()) {
+      return reply.code(503).send({ error: 'Wompi gateway is not configured' });
+    }
+
+    const body = request.body as any;
+    const headerChecksum = request.headers['x-event-checksum'] as string | undefined;
+
+    if (!verifyWompiWebhookChecksum(body, headerChecksum)) {
+      request.log.warn('Rejected Wompi webhook with invalid checksum');
+      return reply.code(401).send({ error: 'Invalid webhook signature' });
+    }
+
+    if (body?.event !== 'transaction.updated') {
+      return reply.code(200).send({ received: true, ignored: body?.event || 'unknown' });
+    }
+
+    const tx = body?.data?.transaction;
+    if (!tx?.reference || !tx?.status) {
+      return reply.code(400).send({ error: 'Malformed transaction payload' });
+    }
+
+    try {
+      const outcome = await sequelize.transaction(async (t) => {
+        const payment = await Payment.findOne({
+          where: { transactionId: String(tx.reference) },
+          transaction: t,
+          lock: t.LOCK.UPDATE,
+        });
+
+        if (!payment) {
+          return { notFound: true };
+        }
+
+        // Amount guard: compare expected COP cents against incoming amount_in_cents
+        const expectedCents = Math.round(Number(payment.amount)) * 100;
+        if (typeof tx.amount_in_cents === 'number' && tx.amount_in_cents !== expectedCents) {
+          await logReservationEvent(
+            {
+              reservationId: payment.reservationId,
+              action: 'WEBHOOK_AMOUNT_MISMATCH',
+              actor: 'WOMPI_WEBHOOK',
+              metadata: { paymentId: payment.id, expectedCents, receivedCents: tx.amount_in_cents },
+            },
+            t
+          );
+          return { mismatch: true };
+        }
+
+        const nextStatus = mapWompiTransactionStatus(tx.status);
+        // Idempotent guard: never downgrade an already approved or refunded payment
+        if (payment.status === 'APROBADO' || payment.status === 'REEMBOLSADO') {
+          return { idempotent: true, status: payment.status };
+        }
+        if (payment.status === nextStatus) {
+          return { idempotent: true, status: payment.status };
+        }
+
+        payment.status = nextStatus;
+        payment.method = mapWompiPaymentMethod(tx.payment_method_type);
+        await payment.save({ transaction: t });
+
+        await logReservationEvent(
+          {
+            reservationId: payment.reservationId,
+            action: `WEBHOOK_PAYMENT_${nextStatus}`,
+            actor: 'WOMPI_WEBHOOK',
+            metadata: {
+              paymentId: payment.id,
+              wompiTransactionId: tx.id,
+              wompiStatus: tx.status,
+              reference: tx.reference,
+            },
+          },
+          t
+        );
+
+        await syncReservationAndGuestFinancials(payment.reservationId, t);
+        return { processed: true, status: nextStatus };
+      });
+
+      if ('mismatch' in outcome && outcome.mismatch) {
+        return reply.code(400).send({ error: 'Transaction amount mismatch' });
+      }
+      return reply.code(200).send({ received: true, ...outcome });
+    } catch (error) {
+      request.log.error(error);
+      return reply.code(500).send({ error: 'Webhook processing error' });
+    }
+  });
+
+  // Refund an approved payment (Staff/Admin)
+  app.post('/:id/refund', {
+    preHandler: [requireRole(STAFF_ROLES)],
+    schema: {
+      tags: ['Payments'],
+      summary: 'Mark an approved payment as refunded and sync reservation balance',
+      params: z.object({ id: z.string() }),
+      body: z.object({
+        reason: z.string().max(240).optional(),
+      }).optional(),
+    },
+  }, async (request, reply) => {
+    try {
+      const outcome = await sequelize.transaction(async (t) => {
+        const payment = await Payment.findByPk(request.params.id, { transaction: t, lock: t.LOCK.UPDATE });
+        if (!payment) return { error: { code: 404, message: 'Pago no encontrado.' } };
+        if (payment.status !== 'APROBADO') {
+          return { error: { code: 409, message: 'Solo se pueden reembolsar pagos aprobados.' } };
+        }
+
+        payment.status = 'REEMBOLSADO';
+        await payment.save({ transaction: t });
+
+        await logReservationEvent(
+          {
+            reservationId: payment.reservationId,
+            action: 'PAYMENT_REFUNDED',
+            actor: 'ADMIN',
+            metadata: { paymentId: payment.id, amount: payment.amount, reason: request.body?.reason || null },
+          },
+          t
+        );
+
+        await syncReservationAndGuestFinancials(payment.reservationId, t);
+        return { payment };
+      });
+
+      if ('error' in outcome && outcome.error) {
+        return reply.code(outcome.error.code).send({ success: false, error: outcome.error.message });
+      }
+      return reply.send({ success: true, payment: outcome.payment });
+    } catch (error) {
+      request.log.error(error);
+      return reply.code(500).send({ error: 'Error al reembolsar el pago.' });
+    }
+  });
+
+  // GET ALL REAL PERSISTED PAYMENTS (Staff)
+  app.get('/', {
+    preHandler: [requireRole(STAFF_ROLES)],
+    schema: {
+      tags: ['Payments'],
+      summary: 'Get all persisted payment records',
+    },
+  }, async (request, reply) => {
+    try {
+      return await Payment.findAll({
         include: [
           {
             model: Reservation,
             include: [
               { model: Guest, attributes: ['id', 'fullName', 'phone', 'email'] },
-              { model: Property, attributes: ['id', 'name'] }
-            ]
-          }
+              { model: Property, attributes: ['id', 'name'] },
+            ],
+          },
         ],
-        order: [['createdAt', 'DESC']]
+        order: [['createdAt', 'DESC']],
       });
-
-      // 2. Also fetch reservations to make sure any reservations with deposits appear as payment ledger items
-      const reservations = await Reservation.findAll({
-        include: [
-          { model: Guest, attributes: ['id', 'fullName', 'phone', 'email'] },
-          { model: Property, attributes: ['id', 'name'] }
-        ],
-        order: [['createdAt', 'DESC']]
-      });
-
-      // Combine into a cohesive list of payment records
-      const existingResIdsWithPayment = new Set(payments.map(p => p.reservationId));
-
-      const synthesizedPayments = reservations
-        .filter(r => !existingResIdsWithPayment.has(r.id))
-        .map(r => ({
-          id: `PAY-${r.id.substring(0, 8).toUpperCase()}`,
-          reservationId: r.id,
-          amount: r.depositRequired || Math.round(r.totalPrice * 0.5),
-          method: 'TRANSFERENCIA',
-          status: r.status === 'CONFIRMADA' || r.status === 'CHECK_IN' || r.status === 'COMPLETADA' ? 'APROBADO' : 'PENDIENTE',
-          transactionId: r.reservationCode || `TX-${r.id.substring(0, 6)}`,
-          receiptUrl: null,
-          createdAt: r.createdAt,
-          reservation: r
-        }));
-
-      return [...payments, ...synthesizedPayments];
     } catch (error) {
       request.log.error(error);
       return reply.code(500).send({ error: 'Internal Server Error' });
     }
   });
 
-  // CREATE PAYMENT (Admin)
+  // CREATE MANUAL PAYMENT (Staff/Admin)
   app.post('/', {
+    preHandler: [requireRole(STAFF_ROLES)],
     schema: {
       tags: ['Payments'],
-      summary: 'Record a new payment',
+      summary: 'Record a manual payment and synchronize reservation balance/status',
       body: z.object({
-        reservationId: z.string().uuid(),
-        amount: z.coerce.number().min(1),
-        method: z.string().default('TRANSFERENCIA'),
-        status: z.enum(['PENDIENTE', 'APROBADO', 'RECHAZADO', 'REEMBOLSADO']).default('APROBADO'),
+        reservationId: z.string().min(1),
+        amount: z.coerce.number().positive(),
+        method: z.string().min(2).default('TRANSFERENCIA'),
+        status: z.enum(['PENDIENTE', 'APROBADO', 'RECHAZADO', 'REEMBOLSADO']).default('PENDIENTE'),
         transactionId: z.string().optional(),
-        receiptUrl: z.string().optional()
-      })
-    }
+        receiptUrl: z.string().optional(),
+      }),
+    },
   }, async (request, reply) => {
     try {
-      const payment = await Payment.create(request.body);
-      return reply.code(201).send(payment);
+      const outcome = await sequelize.transaction(async (t) => {
+        const reservation = await Reservation.findByPk(request.body.reservationId, {
+          transaction: t,
+          lock: t.LOCK.UPDATE,
+        });
+        if (!reservation) {
+          return { error: { code: 404, message: 'Reserva no encontrada.' } };
+        }
+
+        if (request.body.transactionId?.trim()) {
+          const dup = await Payment.findOne({
+            where: { transactionId: request.body.transactionId.trim() },
+            transaction: t,
+          });
+          if (dup) {
+            return { error: { code: 409, message: 'Ya existe un pago con ese número de referencia.' } };
+          }
+        }
+
+        const payment = await Payment.create(
+          {
+            ...request.body,
+            amount: Math.round(request.body.amount),
+            transactionId: request.body.transactionId?.trim() || null,
+          },
+          { transaction: t }
+        );
+
+        await logReservationEvent(
+          {
+            reservationId: reservation.id,
+            action: 'MANUAL_PAYMENT_RECORDED',
+            actor: 'ADMIN',
+            metadata: { paymentId: payment.id, amount: payment.amount, method: payment.method, status: payment.status },
+          },
+          t
+        );
+
+        await syncReservationAndGuestFinancials(reservation.id, t);
+        return { payment };
+      });
+
+      if ('error' in outcome && outcome.error) {
+        return reply.code(outcome.error.code).send({ error: outcome.error.message });
+      }
+      return reply.code(201).send(outcome.payment);
     } catch (error) {
       request.log.error(error);
       return reply.code(500).send({ error: 'Error recording payment' });
     }
   });
 
-  // UPDATE PAYMENT STATUS (Admin)
+  // UPDATE PAYMENT STATUS (Staff/Admin)
   app.put('/:id/status', {
+    preHandler: [requireRole(STAFF_ROLES)],
     schema: {
       tags: ['Payments'],
-      summary: 'Update payment status',
-      params: z.object({
-        id: z.string()
-      }),
+      summary: 'Update payment status and sync reservation balance',
+      params: z.object({ id: z.string() }),
       body: z.object({
-        status: z.enum(['PENDIENTE', 'APROBADO', 'RECHAZADO', 'REEMBOLSADO'])
-      })
-    }
+        status: z.enum(['PENDIENTE', 'APROBADO', 'RECHAZADO', 'REEMBOLSADO']),
+      }),
+    },
   }, async (request, reply) => {
     try {
       const { id } = request.params;
-      const payment = await Payment.findByPk(id);
-
-      if (!payment) {
-        return reply.code(404).send({ error: 'Payment not found' });
+      if (id.startsWith('PAY-')) {
+        return reply.code(400).send({
+          error: 'Este registro es solo una referencia pendiente. Registra un pago real primero.',
+        });
       }
 
-      payment.status = request.body.status;
-      await payment.save();
-      return reply.send(payment);
+      const updated = await sequelize.transaction(async (t) => {
+        const payment = await Payment.findByPk(id, { transaction: t, lock: t.LOCK.UPDATE });
+        if (!payment) return null;
+
+        const prevStatus = payment.status;
+        payment.status = request.body.status;
+        await payment.save({ transaction: t });
+
+        await logReservationEvent(
+          {
+            reservationId: payment.reservationId,
+            action: 'PAYMENT_STATUS_CHANGED',
+            fromStatus: prevStatus,
+            toStatus: payment.status,
+            actor: 'ADMIN',
+            metadata: { paymentId: payment.id },
+          },
+          t
+        );
+
+        await syncReservationAndGuestFinancials(payment.reservationId, t);
+        return payment;
+      });
+
+      if (!updated) {
+        return reply.code(404).send({ error: 'Payment not found' });
+      }
+      return reply.send(updated);
     } catch (error) {
       request.log.error(error);
       return reply.code(500).send({ error: 'Error updating payment status' });

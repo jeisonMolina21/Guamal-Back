@@ -1,4 +1,4 @@
-import { Sequelize } from 'sequelize-typescript';
+import { Sequelize, DataType } from 'sequelize-typescript';
 import { env } from '../config/env';
 import { Property } from './models/Property';
 import { Guest } from './models/Guest';
@@ -8,6 +8,8 @@ import { SystemSetting } from './models/SystemSetting';
 import { Package } from './models/Package';
 import { Inquiry } from './models/Inquiry';
 import { User } from './models/User';
+import { AvailabilityBlock } from './models/AvailabilityBlock';
+import { ReservationAuditLog } from './models/ReservationAuditLog';
 
 const isSqlite = env.DATABASE_URL.startsWith('sqlite:');
 
@@ -24,7 +26,9 @@ export const sequelize = isSqlite
         SystemSetting,
         Package,
         Inquiry,
-        User
+        User,
+        AvailabilityBlock,
+        ReservationAuditLog
       ],
     })
   : new Sequelize(env.DATABASE_URL, {
@@ -44,7 +48,9 @@ export const sequelize = isSqlite
         SystemSetting,
         Package,
         Inquiry,
-        User
+        User,
+        AvailabilityBlock,
+        ReservationAuditLog
       ],
     });
 
@@ -55,6 +61,18 @@ export const connectDB = async () => {
     
     // Sync schemas (without alter for fast startup)
     await sequelize.sync();
+
+    // Safely add nullable availableRoles column on existing deployments lacking it
+    const qi = sequelize.getQueryInterface();
+    const userColumns = await qi.describeTable('users');
+    if (!userColumns.availableRoles) {
+      await qi.addColumn('users', 'availableRoles', {
+        type: DataType.TEXT,
+        allowNull: true,
+      });
+      console.log('✅ Columna users.availableRoles agregada automáticamente');
+    }
+
     console.log('✅ Modelos de Sequelize sincronizados en villa_mcj');
   } catch (error) {
     console.error('❌ Error conectando a Sequelize:', error);

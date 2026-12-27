@@ -1,13 +1,19 @@
-import { FastifyPluginAsync } from 'fastify';
+import { FastifyPluginAsyncZod } from 'fastify-type-provider-zod';
+import { z } from 'zod';
 import { SystemSetting } from '../../database/models/SystemSetting';
+import { ADMIN_ROLES, requireRole } from '../../middleware/auth';
 
-export const settingsRoutes: FastifyPluginAsync = async (app) => {
-  // Public settings (for frontend web)
-  app.get('/public', async (request, reply) => {
+export const settingsRoutes: FastifyPluginAsyncZod = async (app) => {
+  app.get('/public', {
+    schema: {
+      tags: ['Settings'],
+      summary: 'Get public non-sensitive settings',
+    },
+  }, async (request, reply) => {
     try {
       const settings = await SystemSetting.findAll();
       const dict: Record<string, string> = {};
-      settings.forEach(s => {
+      settings.forEach((s) => {
         const isPub = (s as any).isPublic;
         if (isPub === true || isPub === 1 || isPub === '1' || isPub === 'true') {
           dict[s.key] = s.value;
@@ -20,22 +26,33 @@ export const settingsRoutes: FastifyPluginAsync = async (app) => {
     }
   });
 
-  // All settings (for admin panel)
-  app.get('/', async (request, reply) => {
+  app.get('/', {
+    preHandler: [requireRole(ADMIN_ROLES)],
+    schema: {
+      tags: ['Settings'],
+      summary: 'Get all settings (Admin only)',
+    },
+  }, async (request, reply) => {
     try {
-      const settings = await SystemSetting.findAll({ order: [['category', 'ASC']] });
-      return settings;
+      return await SystemSetting.findAll({ order: [['category', 'ASC']] });
     } catch (error) {
       request.log.error(error);
       return reply.code(500).send({ error: 'Failed to fetch settings' });
     }
   });
 
-  // Update a setting by key
-  app.put('/:key', async (request, reply) => {
+  app.put('/:key', {
+    preHandler: [requireRole(ADMIN_ROLES)],
+    schema: {
+      tags: ['Settings'],
+      summary: 'Update a setting by key (Admin only)',
+      params: z.object({ key: z.string().min(1).max(120) }),
+      body: z.object({ value: z.string().max(4000) }),
+    },
+  }, async (request, reply) => {
     try {
-      const { key } = request.params as { key: string };
-      const { value } = request.body as { value: string };
+      const { key } = request.params;
+      const { value } = request.body;
 
       const setting = await SystemSetting.findOne({ where: { key } });
       if (!setting) {
@@ -44,7 +61,6 @@ export const settingsRoutes: FastifyPluginAsync = async (app) => {
 
       setting.value = value;
       await setting.save();
-
       return { success: true, setting };
     } catch (error) {
       request.log.error(error);

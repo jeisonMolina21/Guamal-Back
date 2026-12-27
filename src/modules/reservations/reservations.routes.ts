@@ -5,279 +5,474 @@ import { Property } from '../../database/models/Property';
 import { Guest } from '../../database/models/Guest';
 import { Reservation } from '../../database/models/Reservation';
 import { Payment } from '../../database/models/Payment';
+import { Package } from '../../database/models/Package';
+import { AvailabilityBlock } from '../../database/models/AvailabilityBlock';
+import { ReservationAuditLog } from '../../database/models/ReservationAuditLog';
+import { SystemSetting } from '../../database/models/SystemSetting';
 import { Op, Transaction } from 'sequelize';
+import {
+  diffNights,
+  generateUniqueReservationCode,
+  isValidIsoDate,
+  parseAssignedPropertyIds,
+  todayInBogota,
+} from '../../utils/dates';
+import { syncReservationAndGuestFinancials } from '../../utils/reservationLedger';
+import {
+  calculateCancellationOutcome,
+  canTransitionStatus,
+  logReservationEvent,
+} from '../../utils/reservationLifecycle';
+import { isActiveStaffRequest, requireRole, STAFF_ROLES } from '../../middleware/auth';
 
 export const reservationsRoutes: FastifyPluginAsyncZod = async (app) => {
-  // Get all reservations with Property and Guest
   app.get('/', {
+    preHandler: [requireRole(STAFF_ROLES)],
     schema: {
       tags: ['Reservations'],
       summary: 'Get all reservations',
       querystring: z.object({
         status: z.string().optional(),
-      })
-    }
+      }),
+    },
   }, async (request, reply) => {
     try {
       const { status } = request.query;
       const where: any = {};
       if (status) where.status = status;
 
-      const reservations = await Reservation.findAll({
+      return await Reservation.findAll({
         where,
-        include: [
-          { model: Property },
-          { model: Guest },
-          { model: Payment }
-        ],
-        order: [['createdAt', 'DESC']]
+        include: [{ model: Property }, { model: Guest }, { model: Payment }],
+        order: [['createdAt', 'DESC']],
       });
-      return reservations;
     } catch (err) {
       request.log.error(err);
       return reply.code(500).send({ error: 'Internal Server Error' });
     }
   });
 
-  // Get reservation by ID or code
   app.get('/:identifier', {
     schema: {
       tags: ['Reservations'],
       summary: 'Get reservation by ID or Reservation Code',
-      params: z.object({
-        identifier: z.string()
-      })
-    }
+      params: z.object({ identifier: z.string() }),
+    },
   }, async (request, reply) => {
     try {
       const { identifier } = request.params;
-      let res = await Reservation.findOne({
-        where: { reservationCode: identifier },
-        include: [{ model: Property }, { model: Guest }, { model: Payment }]
+      const include = [{ model: Property }, { model: Guest }, { model: Payment }];
+      let res = await Reservation.findOne({ where: { reservationCode: identifier }, include });
+      if (!res) {
+        res = await Reservation.findByPk(identifier, { include });
+      }
+      if (!res) {
+        return reply.code(404).send({ error: 'Reserva no encontrada.' });
+      }
+      const isStaff = await isActiveStaffRequest(request);
+      if (!isStaff) {
+        // Redact PII on public lookup by reservation code
+        return {
+          id: res.id,
+          reservationCode: res.reservationCode,
+          propertyId: res.propertyId,
+          property: res.property ? { id: res.property.id, name: res.property.name, imageUrl: res.property.imageUrl } : null,
+          assignedPropertyIds: res.assignedPropertyIds,
+          checkIn: res.checkIn,
+          checkOut: res.checkOut,
+          guestsCount: res.guestsCount,
+          totalPrice: res.totalPrice,
+          depositRequired: res.depositRequired,
+          balanceDue: res.balanceDue,
+          status: res.status,
+          expiresAt: res.expiresAt,
+        };
+      }
+      const auditLogs = await ReservationAuditLog.findAll({
+        where: { reservationId: res.id },
+        order: [['createdAt', 'DESC']],
+        limit: 20,
       });
-      if (!res) {
-        res = await Reservation.findByPk(identifier, {
-          include: [{ model: Property }, { model: Guest }, { model: Payment }]
-        });
-      }
-      if (!res) {
-        return reply.code(404).send({ error: 'Reservation not found' });
-      }
-      return res;
+      return { ...(res.toJSON() as Record<string, any>), auditLogs };
     } catch (err) {
       request.log.error(err);
       return reply.code(500).send({ error: 'Internal Server Error' });
     }
   });
 
-  // Create a new reservation with STRICT ATOMIC CONCURRENCY & PESSIMISTIC LOCKING
   app.post('/', {
+    config: {
+      rateLimit: { max: 20, timeWindow: '1 minute' },
+    },
     schema: {
       tags: ['Reservations'],
-      summary: 'Create a new reservation with concurrency control and multi-property support',
+      summary: 'Create a reservation with strict dates, blocks, package discounts, concurrency locks and audit log',
       body: z.object({
         propertyId: z.string().optional(),
         propertyIds: z.array(z.string()).optional(),
-        checkInDate: z.string(), // YYYY-MM-DD
-        checkOutDate: z.string(), // YYYY-MM-DD
-        guestsCount: z.number().int().min(1).max(20),
+        autoCombine: z.boolean().optional().default(true),
+        packageSlug: z.string().optional(),
+        checkInDate: z.string(),
+        checkOutDate: z.string(),
+        guestsCount: z.number().int().min(1).max(40),
         source: z.string().default('WEB_DIRECT'),
         notes: z.string().optional(),
         guest: z.object({
           name: z.string().min(2),
-          email: z.string().email(),
+          email: z.string().trim().email(),
           phone: z.string().min(7),
           documentId: z.string().optional(),
           cityOrigin: z.string().optional(),
-        })
-      })
-    }
+        }),
+      }),
+    },
   }, async (request, reply) => {
-    const { propertyId, propertyIds, checkInDate, checkOutDate, guestsCount, guest, source, notes } = request.body;
-    const checkIn = new Date(checkInDate);
-    const checkOut = new Date(checkOutDate);
+    const {
+      propertyId,
+      propertyIds,
+      autoCombine,
+      packageSlug,
+      checkInDate,
+      checkOutDate,
+      guestsCount,
+      guest,
+      source,
+      notes,
+    } = request.body;
 
-    if (checkOut <= checkIn) {
-      return reply.code(400).send({ 
+    const checkInStr = checkInDate.trim().split('T')[0];
+    const checkOutStr = checkOutDate.trim().split('T')[0];
+
+    if (!isValidIsoDate(checkInStr) || !isValidIsoDate(checkOutStr)) {
+      return reply.code(400).send({
+        success: false,
         code: 'INVALID_DATES',
-        error: 'La fecha de salida debe ser posterior a la fecha de llegada' 
+        error: 'Las fechas deben tener formato válido YYYY-MM-DD.',
       });
     }
 
-    const checkInStr = checkInDate.split('T')[0];
-    const checkOutStr = checkOutDate.split('T')[0];
+    if (checkInStr < todayInBogota()) {
+      return reply.code(400).send({
+        success: false,
+        code: 'PAST_DATE',
+        error: 'La fecha de llegada no puede estar en el pasado.',
+      });
+    }
+
+    const nights = diffNights(checkInStr, checkOutStr);
+    if (nights < 1) {
+      return reply.code(400).send({
+        success: false,
+        code: 'INVALID_DATES',
+        error: 'La fecha de salida debe ser posterior a la fecha de llegada.',
+      });
+    }
+
     const now = new Date();
+    const normalizedEmail = guest.email.trim().toLowerCase();
 
     try {
-      // Execute inside an isolated transaction with row-level locks
-      const result = await sequelize.transaction({
-        isolationLevel: Transaction.ISOLATION_LEVELS.READ_COMMITTED
-      }, async (t) => {
-        
-        // 1. Determine target property IDs
-        let targetIds: string[] = [];
-        if (propertyIds && propertyIds.length > 0) {
-          targetIds = propertyIds;
-        } else if (propertyId) {
-          targetIds = [propertyId];
-        } else {
-          // If no specific property requested, find active properties
-          const allProps = await Property.findAll({
+      const result = await sequelize.transaction(
+        { isolationLevel: Transaction.ISOLATION_LEVELS.READ_COMMITTED },
+        async (t) => {
+          // 1. Lock ALL active properties in deterministic ID order (prevents deadlocks)
+          const allActiveProperties = await Property.findAll({
             where: { status: 'ACTIVA' },
-            order: [['capacity', 'DESC']],
+            order: [['id', 'ASC']],
             transaction: t,
-            lock: t.LOCK.UPDATE
-          });
-          targetIds = allProps.map(p => p.id);
-        }
-
-        // 2. Fetch and LOCK the target properties
-        const lockedProperties = await Property.findAll({
-          where: { id: targetIds, status: 'ACTIVA' },
-          transaction: t,
-          lock: t.LOCK.UPDATE // PESSIMISTIC LOCK: Other transactions wait here
-        });
-
-        if (lockedProperties.length === 0) {
-          throw { status: 404, code: 'PROPERTY_NOT_FOUND', message: 'No se encontraron las propiedades seleccionadas.' };
-        }
-
-        // Calculate combined capacity of the selected properties
-        const totalCapacity = lockedProperties.reduce((acc, p) => acc + p.capacity, 0);
-
-        // If guestsCount exceeds single property, auto-combine if needed
-        if (totalCapacity < guestsCount) {
-          // Check if there are other available active properties to combine
-          const additionalProps = await Property.findAll({
-            where: { 
-              status: 'ACTIVA',
-              id: { [Op.notIn]: targetIds }
-            },
-            order: [['capacity', 'DESC']],
-            transaction: t,
-            lock: t.LOCK.UPDATE
+            lock: t.LOCK.UPDATE,
           });
 
-          for (const extra of additionalProps) {
-            if (targetIds.length < 3 && (lockedProperties.reduce((acc, p) => acc + p.capacity, 0)) < guestsCount) {
-              lockedProperties.push(extra);
-              targetIds.push(extra.id);
+          const byId = new Map(allActiveProperties.map((p) => [p.id, p]));
+
+          // 2. Validate requested property IDs strictly
+          const requestedIds = Array.from(
+            new Set(
+              propertyIds && propertyIds.length > 0
+                ? propertyIds.filter((id) => Boolean(id && id.trim()))
+                : propertyId && propertyId.trim()
+                  ? [propertyId.trim()]
+                  : []
+            )
+          );
+
+          let selectedProperties: Property[] = [];
+          if (requestedIds.length > 0) {
+            for (const id of requestedIds) {
+              const found = byId.get(id);
+              if (!found) {
+                throw {
+                  status: 404,
+                  code: 'PROPERTY_NOT_FOUND',
+                  message: 'Una o más cabañas seleccionadas no están disponibles o no existen.',
+                };
+              }
+              selectedProperties.push(found);
+            }
+          } else {
+            const byCapacity = [...allActiveProperties].sort((a, b) => a.capacity - b.capacity);
+            const singleFit = byCapacity.find((p) => p.capacity >= guestsCount);
+            selectedProperties = singleFit
+              ? [singleFit]
+              : [...allActiveProperties].sort((a, b) => b.capacity - a.capacity);
+          }
+
+          // 3. Gather occupied IDs from active reservations AND AvailabilityBlocks
+          const [overlappingReservations, overlappingBlocks] = await Promise.all([
+            Reservation.findAll({
+              where: {
+                [Op.and]: [
+                  { checkIn: { [Op.lt]: checkOutStr } },
+                  { checkOut: { [Op.gt]: checkInStr } },
+                  {
+                    [Op.or]: [
+                      { status: { [Op.in]: ['CONFIRMADA', 'CHECK_IN'] } },
+                      {
+                        status: 'PENDIENTE',
+                        [Op.or]: [{ expiresAt: { [Op.gt]: now } }, { expiresAt: null }],
+                      },
+                    ],
+                  },
+                ],
+              },
+              transaction: t,
+              lock: t.LOCK.UPDATE,
+            }),
+            AvailabilityBlock.findAll({
+              where: {
+                startDate: { [Op.lt]: checkOutStr },
+                endDate: { [Op.gt]: checkInStr },
+              },
+              transaction: t,
+            }),
+          ]);
+
+          const occupiedIds = new Set<string>();
+          for (const res of overlappingReservations) {
+            for (const pid of parseAssignedPropertyIds(res.assignedPropertyIds, res.propertyId)) {
+              occupiedIds.add(pid);
+            }
+          }
+          for (const block of overlappingBlocks) {
+            occupiedIds.add(block.propertyId);
+          }
+
+          if (requestedIds.length > 0) {
+            if (selectedProperties.some((p) => occupiedIds.has(p.id))) {
+              throw {
+                status: 409,
+                code: 'DATES_ALREADY_BOOKED',
+                message:
+                  'Lo sentimos, las cabañas seleccionadas no están disponibles para estas fechas (ya reservadas o bloqueadas por mantenimiento).',
+              };
+            }
+          } else {
+            selectedProperties = selectedProperties.filter((p) => !occupiedIds.has(p.id));
+          }
+
+          // 4. Capacity check + optional auto-combine
+          let totalCapacity = selectedProperties.reduce((acc, p) => acc + p.capacity, 0);
+          if (totalCapacity < guestsCount) {
+            if (!autoCombine) {
+              throw {
+                status: 400,
+                code: 'CAPACITY_EXCEEDED',
+                message: `El aforo máximo de la selección es de ${totalCapacity} personas (solicitaste ${guestsCount}).`,
+              };
+            }
+
+            const selectedIds = new Set(selectedProperties.map((p) => p.id));
+            const freeExtras = allActiveProperties
+              .filter((p) => !selectedIds.has(p.id) && !occupiedIds.has(p.id))
+              .sort((a, b) => b.capacity - a.capacity);
+
+            for (const extra of freeExtras) {
+              if (totalCapacity >= guestsCount) break;
+              selectedProperties.push(extra);
+              selectedIds.add(extra.id);
+              totalCapacity += extra.capacity;
+            }
+
+            if (totalCapacity < guestsCount) {
+              throw {
+                status: 400,
+                code: 'CAPACITY_EXCEEDED',
+                message: `El aforo máximo disponible para esas fechas es de ${totalCapacity} personas (solicitaste ${guestsCount}).`,
+              };
             }
           }
 
-          const newTotalCapacity = lockedProperties.reduce((acc, p) => acc + p.capacity, 0);
-          if (newTotalCapacity < guestsCount) {
-            throw {
-              status: 400,
-              code: 'CAPACITY_EXCEEDED',
-              message: `El aforo máximo total de las cabañas seleccionadas es de ${newTotalCapacity} personas (solicitaste ${guestsCount}).`
-            };
+          if (requestedIds.length === 0 && selectedProperties.length > 1) {
+            const trimmed: Property[] = [];
+            let accCap = 0;
+            for (const p of selectedProperties) {
+              if (accCap >= guestsCount) break;
+              trimmed.push(p);
+              accCap += p.capacity;
+            }
+            selectedProperties = trimmed;
           }
+
+          const targetIds = selectedProperties.map((p) => p.id);
+
+          // 5. Compute server-side pricing + optional Package / Coupon validation
+          const pricePerNightTotal = selectedProperties.reduce(
+            (sum, p) => sum + Number(p.pricePerNight),
+            0
+          );
+          let subtotal = Math.round(pricePerNightTotal * nights);
+          let discountApplied = 0;
+          let appliedPackageTitle: string | null = null;
+
+          if (packageSlug?.trim()) {
+            const pkg = await Package.findOne({
+              where: { slug: packageSlug.trim().toLowerCase(), isActive: true },
+              transaction: t,
+            });
+            if (!pkg) {
+              throw {
+                status: 400,
+                code: 'INVALID_PACKAGE',
+                message: 'El código promocional o paquete no existe o no está activo.',
+              };
+            }
+            if (pkg.startDate && checkInStr < String(pkg.startDate)) {
+              throw {
+                status: 400,
+                code: 'PACKAGE_NOT_STARTED',
+                message: `Este paquete aplica a partir del ${pkg.startDate}.`,
+              };
+            }
+            if (pkg.endDate && checkOutStr > String(pkg.endDate)) {
+              throw {
+                status: 400,
+                code: 'PACKAGE_EXPIRED',
+                message: `Este paquete venció el ${pkg.endDate}.`,
+              };
+            }
+            if (nights < Number(pkg.minNights || 1)) {
+              throw {
+                status: 400,
+                code: 'PACKAGE_MIN_NIGHTS',
+                message: `Este paquete requiere mínimo ${pkg.minNights} noches.`,
+              };
+            }
+            if (guestsCount < Number(pkg.minGuests || 1)) {
+              throw {
+                status: 400,
+                code: 'PACKAGE_MIN_GUESTS',
+                message: `Este paquete requiere mínimo ${pkg.minGuests} huéspedes.`,
+              };
+            }
+
+            if (pkg.fixedPrice != null && Number(pkg.fixedPrice) > 0) {
+              const fixed = Math.round(Number(pkg.fixedPrice));
+              discountApplied = Math.max(0, subtotal - fixed);
+              subtotal = fixed;
+            } else if (Number(pkg.discountPercentage) > 0) {
+              const pct = Math.min(100, Number(pkg.discountPercentage));
+              discountApplied = Math.round((subtotal * pct) / 100);
+              subtotal = Math.max(0, subtotal - discountApplied);
+            }
+            appliedPackageTitle = pkg.title;
+          }
+
+          let depositPercent = 50;
+          const depositSetting = await SystemSetting.findOne({
+            where: { key: 'min_deposit_percentage' },
+            transaction: t,
+          });
+          if (depositSetting?.value) {
+            const parsed = Number(depositSetting.value);
+            if (Number.isFinite(parsed) && parsed > 0 && parsed <= 100) {
+              depositPercent = parsed;
+            }
+          }
+
+          const totalPrice = subtotal;
+          const depositRequired = Math.round((totalPrice * depositPercent) / 100);
+
+          // 6. Upsert guest (starts at totalStays: 0; incremented only once confirmed!)
+          const fullName = guest.name.trim();
+          const [guestRecord] = await Guest.findOrCreate({
+            where: { email: normalizedEmail },
+            defaults: {
+              fullName,
+              phone: guest.phone.trim(),
+              email: normalizedEmail,
+              documentId: guest.documentId?.trim() || null,
+              cityOrigin: guest.cityOrigin?.trim() || null,
+              customerTag: 'NUEVO',
+              totalStays: 0,
+              totalSpent: 0,
+            },
+            transaction: t,
+          });
+
+          guestRecord.fullName = fullName;
+          guestRecord.phone = guest.phone.trim();
+          if (guest.documentId?.trim()) guestRecord.documentId = guest.documentId.trim();
+          if (guest.cityOrigin?.trim()) guestRecord.cityOrigin = guest.cityOrigin.trim();
+          await guestRecord.save({ transaction: t });
+
+          // 7. Create reservation + audit log
+          const reservationCode = await generateUniqueReservationCode(t);
+          const expiresAt = new Date(Date.now() + 30 * 60 * 1000);
+          const primaryPropertyId = selectedProperties[0].id;
+          const assignedIds = targetIds.length > 1 ? JSON.stringify(targetIds) : null;
+          const autoNotes = [
+            targetIds.length > 1 ? `Reserva Multi-Cabaña (${selectedProperties.map((p) => p.name).join(' + ')})` : '',
+            appliedPackageTitle ? `Paquete aplicado: ${appliedPackageTitle} (-$${discountApplied.toLocaleString('es-CO')})` : '',
+          ]
+            .filter(Boolean)
+            .join(' | ');
+
+          const newReservation = await Reservation.create(
+            {
+              reservationCode,
+              propertyId: primaryPropertyId,
+              assignedPropertyIds: assignedIds,
+              guestId: guestRecord.id,
+              status: 'PENDIENTE',
+              checkIn: checkInStr,
+              checkOut: checkOutStr,
+              guestsCount,
+              totalPrice,
+              depositRequired,
+              balanceDue: totalPrice,
+              expiresAt,
+              source: source || 'WEB_DIRECT',
+              notes: notes?.trim() || autoNotes || null,
+            },
+            { transaction: t }
+          );
+
+          await logReservationEvent(
+            {
+              reservationId: newReservation.id,
+              action: 'CREATED',
+              fromStatus: null,
+              toStatus: 'PENDIENTE',
+              actor: source || 'WEB_DIRECT',
+              metadata: {
+                nights,
+                discountApplied,
+                packageSlug: packageSlug || null,
+                depositPercent,
+                cabins: selectedProperties.map((p) => p.name),
+              },
+            },
+            t
+          );
+
+          return {
+            newReservation,
+            assignedHouses: selectedProperties.map((p) => p.name),
+            discountApplied,
+            appliedPackageTitle,
+          };
         }
-
-        // 3. CHECK OVERLAPPING RESERVATIONS WITH LOCK
-        // Only active reservations (CONFIRMADA, CHECK_IN) OR non-expired PENDIENTE (hold < 30 mins)
-        const overlappingReservations = await Reservation.findAll({
-          where: {
-            [Op.and]: [
-              { checkIn: { [Op.lt]: checkOutStr } },
-              { checkOut: { [Op.gt]: checkInStr } },
-              {
-                [Op.or]: [
-                  { status: { [Op.in]: ['CONFIRMADA', 'CHECK_IN'] } },
-                  {
-                    status: 'PENDIENTE',
-                    [Op.or]: [
-                      { expiresAt: { [Op.gt]: now } },
-                      { expiresAt: null }
-                    ]
-                  }
-                ]
-              }
-            ]
-          },
-          transaction: t,
-          lock: t.LOCK.UPDATE
-        });
-
-        // Verify if any of the target properties is occupied
-        for (const res of overlappingReservations) {
-          const resOccupiedIds = [res.propertyId];
-          if (res.assignedPropertyIds) {
-            try {
-              const extraIds = JSON.parse(res.assignedPropertyIds);
-              if (Array.isArray(extraIds)) resOccupiedIds.push(...extraIds);
-            } catch (e) {}
-          }
-
-          const conflict = targetIds.some(id => resOccupiedIds.includes(id));
-          if (conflict) {
-            throw {
-              status: 409,
-              code: 'DATES_ALREADY_BOOKED',
-              message: 'Lo sentimos, las cabañas seleccionadas acaban de ser reservadas para estas fechas por otro huésped mientras completabas tus datos.'
-            };
-          }
-        }
-
-        // 4. UPSERT GUEST RECORD
-        const fullName = guest.name.trim();
-        const [guestRecord] = await Guest.findOrCreate({
-          where: { email: guest.email },
-          defaults: {
-            fullName,
-            phone: guest.phone,
-            email: guest.email,
-            documentId: guest.documentId || null,
-            cityOrigin: guest.cityOrigin || null,
-            customerTag: 'HUESPED',
-          },
-          transaction: t
-        });
-
-        guestRecord.fullName = fullName;
-        guestRecord.phone = guest.phone;
-        if (guest.documentId) guestRecord.documentId = guest.documentId;
-        if (guest.cityOrigin) guestRecord.cityOrigin = guest.cityOrigin;
-        guestRecord.totalStays = (guestRecord.totalStays || 0) + 1;
-        await guestRecord.save({ transaction: t });
-
-        // 5. CALCULATE NIGHTS & PRICING
-        const nights = Math.max(1, Math.round((checkOut.getTime() - checkIn.getTime()) / (1000 * 60 * 60 * 24)));
-        const pricePerNightTotal = lockedProperties.reduce((sum, p) => sum + Number(p.pricePerNight), 0);
-        const totalPrice = pricePerNightTotal * nights;
-        const depositRequired = Math.round(totalPrice * 0.5); // 50% anticipo
-
-        // 6. GENERATE CODE & SET 30-MINUTE HOLD EXPIRATION
-        const codeSuffix = Math.floor(1000 + Math.random() * 9000);
-        const reservationCode = `VMCJ-${codeSuffix}`;
-        const expiresAt = new Date(Date.now() + 30 * 60 * 1000); // 30 mins hold
-
-        const primaryPropertyId = lockedProperties[0].id;
-        const assignedIds = targetIds.length > 1 ? JSON.stringify(targetIds) : null;
-
-        const newReservation = await Reservation.create({
-          reservationCode,
-          propertyId: primaryPropertyId,
-          assignedPropertyIds: assignedIds,
-          guestId: guestRecord.id,
-          status: 'PENDIENTE',
-          checkIn: checkInStr,
-          checkOut: checkOutStr,
-          guestsCount,
-          totalPrice,
-          depositRequired,
-          balanceDue: totalPrice,
-          expiresAt,
-          source: source || 'WEB_DIRECT',
-          notes: notes || (targetIds.length > 1 ? `Reserva Multi-Cabaña (${lockedProperties.map(p => p.name).join(' + ')})` : null),
-        }, { transaction: t });
-
-        return {
-          newReservation,
-          assignedHouses: lockedProperties.map(p => p.name),
-        };
-      });
+      );
 
       return reply.code(201).send({
         success: true,
@@ -285,47 +480,180 @@ export const reservationsRoutes: FastifyPluginAsyncZod = async (app) => {
         reservationId: result.newReservation.id,
         reservationCode: result.newReservation.reservationCode,
         assignedHouses: result.assignedHouses,
-        reservation: result.newReservation
+        discountApplied: result.discountApplied,
+        appliedPackageTitle: result.appliedPackageTitle,
+        reservation: result.newReservation,
       });
     } catch (err: any) {
       request.log.error(err);
       const statusCode = err.status || 400;
-      return reply.code(statusCode).send({ 
+      return reply.code(statusCode).send({
         success: false,
         code: err.code || 'RESERVATION_FAILED',
-        error: err.message || 'Error al procesar la reserva' 
+        error: err.message || 'Error al procesar la reserva',
       });
     }
   });
 
-  // Update reservation status (Admin)
-  app.put('/:id/status', {
+  // Cancel reservation with automatic cancellation policy calculation & audit log
+  app.post('/:id/cancel', {
     schema: {
       tags: ['Reservations'],
-      summary: 'Update reservation status',
-      params: z.object({
-        id: z.string(),
-      }),
+      summary: 'Cancel a reservation applying the cancellation policy',
+      params: z.object({ id: z.string() }),
+      body: z.object({
+        reason: z.string().max(300).optional(),
+        guestEmail: z.string().trim().email().optional(),
+        actor: z.string().optional().default('GUEST'),
+      }).optional(),
+    },
+  }, async (request, reply) => {
+    try {
+      const { id } = request.params;
+      const reason = request.body?.reason?.trim();
+      const guestEmail = request.body?.guestEmail?.trim().toLowerCase();
+      const isStaff = await isActiveStaffRequest(request);
+      const actor = isStaff ? request.user.role : request.body?.actor || 'GUEST';
+
+      const outcome = await sequelize.transaction(async (t) => {
+        const include = [{ model: Guest }];
+        let reservation = await Reservation.findByPk(id, { include, transaction: t, lock: t.LOCK.UPDATE });
+        if (!reservation) {
+          reservation = await Reservation.findOne({
+            where: { reservationCode: id },
+            include,
+            transaction: t,
+            lock: t.LOCK.UPDATE,
+          });
+        }
+        if (!reservation) return { error: { code: 404, message: 'Reserva no encontrada.' } };
+
+        // Unauthenticated guests must verify email ownership before canceling
+        if (!isStaff) {
+          const ownerEmail = reservation.guest?.email?.trim().toLowerCase();
+          if (!guestEmail || !ownerEmail || guestEmail !== ownerEmail) {
+            return {
+              error: {
+                code: 403,
+                message: 'Debes confirmar el correo electrónico asociado a la reserva para cancelarla.',
+              },
+            };
+          }
+        }
+
+        if (!canTransitionStatus(reservation.status, 'CANCELADA') || reservation.status === 'CANCELADA') {
+          return {
+            error: {
+              code: 409,
+              message: `No es posible cancelar una reserva en estado ${reservation.status}.`,
+            },
+          };
+        }
+
+        const approvedPaid =
+          (await Payment.sum('amount', {
+            where: { reservationId: reservation.id, status: 'APROBADO' },
+            transaction: t,
+          })) || 0;
+
+        const policy = calculateCancellationOutcome(reservation.checkIn, approvedPaid);
+        const fromStatus = reservation.status;
+        reservation.status = 'CANCELADA';
+        reservation.expiresAt = null;
+        if (reason) {
+          reservation.notes = reservation.notes
+            ? `${reservation.notes} | Cancelada: ${reason}`
+            : `Cancelada: ${reason}`;
+        }
+        await reservation.save({ transaction: t });
+
+        await logReservationEvent(
+          {
+            reservationId: reservation.id,
+            action: 'CANCELLED',
+            fromStatus,
+            toStatus: 'CANCELADA',
+            actor,
+            metadata: { reason: reason || null, ...policy },
+          },
+          t
+        );
+
+        const synced = await syncReservationAndGuestFinancials(reservation.id, t);
+        return { reservation: synced, policy };
+      });
+
+      if ('error' in outcome && outcome.error) {
+        return reply.code(outcome.error.code).send({ success: false, error: outcome.error.message });
+      }
+
+      return reply.send({ success: true, ...outcome });
+    } catch (err) {
+      request.log.error(err);
+      return reply.code(500).send({ error: 'Internal Server Error' });
+    }
+  });
+
+  app.put('/:id/status', {
+    preHandler: [requireRole(STAFF_ROLES)],
+    schema: {
+      tags: ['Reservations'],
+      summary: 'Update reservation status respecting the state machine and logging audit trail',
+      params: z.object({ id: z.string() }),
       body: z.object({
         status: z.enum(['PENDIENTE', 'CONFIRMADA', 'CHECK_IN', 'COMPLETADA', 'CANCELADA']),
         notes: z.string().optional(),
-      })
-    }
+      }),
+    },
   }, async (request, reply) => {
     try {
       const { id } = request.params;
       const { status, notes } = request.body;
 
-      const reservation = await Reservation.findByPk(id);
-      if (!reservation) {
-        return reply.code(404).send({ error: 'Reservation not found' });
+      const outcome = await sequelize.transaction(async (t) => {
+        const reservation = await Reservation.findByPk(id, { transaction: t, lock: t.LOCK.UPDATE });
+        if (!reservation) return { error: { code: 404, message: 'Reservation not found' } };
+
+        if (!canTransitionStatus(reservation.status, status)) {
+          return {
+            error: {
+              code: 409,
+              message: `Transición no permitida: ${reservation.status} → ${status}.`,
+            },
+          };
+        }
+
+        const fromStatus = reservation.status;
+        reservation.status = status;
+        if (notes !== undefined) reservation.notes = notes;
+        if (['CONFIRMADA', 'CHECK_IN', 'COMPLETADA', 'CANCELADA'].includes(status)) {
+          reservation.expiresAt = null;
+        }
+        await reservation.save({ transaction: t });
+
+        if (fromStatus !== status) {
+          await logReservationEvent(
+            {
+              reservationId: reservation.id,
+              action: 'STATUS_CHANGED',
+              fromStatus,
+              toStatus: status,
+              actor: 'ADMIN',
+              metadata: notes ? { notes } : null,
+            },
+            t
+          );
+        }
+
+        const synced = await syncReservationAndGuestFinancials(reservation.id, t);
+        return { reservation: synced };
+      });
+
+      if ('error' in outcome && outcome.error) {
+        return reply.code(outcome.error.code).send({ error: outcome.error.message });
       }
 
-      reservation.status = status;
-      if (notes !== undefined) reservation.notes = notes;
-      await reservation.save();
-
-      return { success: true, reservation };
+      return { success: true, reservation: outcome.reservation };
     } catch (err) {
       request.log.error(err);
       return reply.code(500).send({ error: 'Internal Server Error' });

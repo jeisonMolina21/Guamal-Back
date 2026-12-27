@@ -14,31 +14,38 @@ export async function runSeed() {
     await sequelize.authenticate();
     await sequelize.sync({ alter: true });
 
-    // 0. SuperAdmin & Default Users
+    // 0. SuperAdmin & Default Users (read strictly from env vars — never hardcode passwords in git)
     const userCount = await User.count();
     if (userCount === 0) {
-      console.log('📌 Insertando usuarios iniciales (SuperAdmin)...');
-      const salt = await bcrypt.genSalt(10);
-      const superAdminPassHash = await bcrypt.hash('Horizonte.2026', salt);
-      const adminPassHash = await bcrypt.hash('admin123', salt);
+      const superEmail = process.env.SEED_SUPERADMIN_EMAIL?.trim().toLowerCase();
+      const superPass = process.env.SEED_SUPERADMIN_PASSWORD;
+      const adminEmail = process.env.SEED_ADMIN_EMAIL?.trim().toLowerCase();
+      const adminPass = process.env.SEED_ADMIN_PASSWORD;
 
-      await User.bulkCreate([
-        {
-          name: 'Jeison Molina (SuperAdmin)',
-          email: 'jm6120346@gmail.com',
-          passwordHash: superAdminPassHash,
-          role: 'SUPERADMIN',
-          isActive: true,
-        },
-        {
-          name: 'Administrador Guamal',
-          email: 'admin@guamal.com',
-          passwordHash: adminPassHash,
-          role: 'ADMINISTRADOR',
-          isActive: true,
+      if (superEmail && superPass) {
+        const usersToCreate = [
+          {
+            name: 'SuperAdmin Villa MCJ',
+            email: superEmail,
+            passwordHash: await bcrypt.hash(superPass, 10),
+            role: 'SUPERADMIN',
+            isActive: true,
+          },
+        ];
+        if (adminEmail && adminPass) {
+          usersToCreate.push({
+            name: 'Administrador Villa MCJ',
+            email: adminEmail,
+            passwordHash: await bcrypt.hash(adminPass, 10),
+            role: 'ADMINISTRADOR',
+            isActive: true,
+          });
         }
-      ]);
-      console.log('✅ SuperAdmin creado: jm6120346@gmail.com / Horizonte.2026');
+        await User.bulkCreate(usersToCreate);
+        console.log(`✅ Usuarios iniciales creados (${usersToCreate.length}).`);
+      } else {
+        console.log('ℹ️ SEED_SUPERADMIN_EMAIL / SEED_SUPERADMIN_PASSWORD no definidos; se omite siembra de usuarios.');
+      }
     }
 
     // 1. Properties (Colección Completa de 6 Cabañas y Refugios)
