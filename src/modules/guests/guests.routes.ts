@@ -2,7 +2,7 @@ import { FastifyPluginAsyncZod } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import { Guest } from '../../database/models/Guest';
 import { Reservation } from '../../database/models/Reservation';
-import { requireRole, STAFF_ROLES } from '../../middleware/auth';
+import { ADMIN_ROLES, requireRole, STAFF_ROLES } from '../../middleware/auth';
 
 export const guestsRoutes: FastifyPluginAsyncZod = async (app) => {
   app.get('/', {
@@ -109,7 +109,7 @@ export const guestsRoutes: FastifyPluginAsyncZod = async (app) => {
   });
 
   app.delete('/:id', {
-    preHandler: [requireRole(STAFF_ROLES)],
+    preHandler: [requireRole(ADMIN_ROLES)],
     schema: {
       tags: ['Guests'],
       summary: 'Delete guest by ID',

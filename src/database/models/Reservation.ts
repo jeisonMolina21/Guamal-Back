@@ -42,6 +42,12 @@ export class Reservation extends Model {
   declare guest: Guest;
 
   @Column({
+    type: DataType.UUID,
+    allowNull: true,
+  })
+  declare userId: string | null;
+
+  @Column({
     type: DataType.DATEONLY,
     allowNull: false,
   })

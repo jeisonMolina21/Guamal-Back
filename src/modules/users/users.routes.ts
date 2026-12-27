@@ -44,7 +44,11 @@ export const usersRoutes: FastifyPluginAsyncZod = async (app) => {
         attributes: ['id', 'name', 'email', 'role', 'availableRoles', 'isActive', 'lastLogin', 'createdAt'],
         order: [['createdAt', 'DESC']],
       });
-      return users.map(sanitizeUser);
+      const sanitized = users.map(sanitizeUser);
+      // Least privilege: ADMINISTRADOR cannot see SUPERADMIN accounts
+      return request.user.role === 'SUPERADMIN'
+        ? sanitized
+        : sanitized.filter((u) => !u.availableRoles.includes('SUPERADMIN'));
     } catch (error) {
       request.log.error(error);
       return reply.code(500).send({ error: 'Failed to fetch users' });
@@ -59,7 +63,7 @@ export const usersRoutes: FastifyPluginAsyncZod = async (app) => {
       body: z.object({
         name: z.string().trim().min(2, 'El nombre debe tener al menos 2 caracteres.'),
         email: z.string().trim().email('Correo electrónico inválido.'),
-        password: z.string().min(8, 'La contraseña debe tener al menos 8 caracteres.'),
+        password: z.string().min(8, 'La contraseña debe tener al menos 8 caracteres.').max(128),
         role: roleEnum.optional(),
         availableRoles: z.array(roleEnum).min(1).optional(),
       }),
@@ -70,9 +74,12 @@ export const usersRoutes: FastifyPluginAsyncZod = async (app) => {
       const roles = resolveRequestedRoles(role as UserRole | undefined, availableRoles as UserRole[] | undefined);
       const primaryRole = roles[0];
 
-      // Prevent privilege escalation: only SUPERADMIN can create or grant SUPERADMIN
+      // Prevent privilege escalation: only SUPERADMIN can create SUPERADMIN or ADMINISTRADOR
       if (roles.includes('SUPERADMIN') && request.user.role !== 'SUPERADMIN') {
         return reply.code(403).send({ error: 'Solo un Superadmin puede crear cuentas con rol Superadmin.' });
+      }
+      if (roles.includes('ADMINISTRADOR') && request.user.role !== 'SUPERADMIN') {
+        return reply.code(403).send({ error: 'Solo un Superadmin puede crear cuentas con rol Administrador.' });
       }
 
       const normalizedEmail = email.toLowerCase().trim();
@@ -110,7 +117,7 @@ export const usersRoutes: FastifyPluginAsyncZod = async (app) => {
       body: z.object({
         name: z.string().trim().min(2).optional(),
         email: z.string().trim().email().optional(),
-        password: z.string().min(8).optional(),
+        password: z.string().min(8).max(128).optional(),
         role: roleEnum.optional(),
         availableRoles: z.array(roleEnum).min(1).optional(),
       }),
@@ -127,6 +134,18 @@ export const usersRoutes: FastifyPluginAsyncZod = async (app) => {
       if (currentRoles.includes('SUPERADMIN') && request.user.role !== 'SUPERADMIN') {
         return reply.code(403).send({ error: 'Solo un Superadmin puede modificar a otro Superadmin.' });
       }
+      if (
+        request.user.role !== 'SUPERADMIN' &&
+        user.id !== request.user.id &&
+        currentRoles.includes('ADMINISTRADOR')
+      ) {
+        return reply.code(403).send({ error: 'Solo un Superadmin puede modificar a otro Administrador.' });
+      }
+      if (user.id === request.user.id && (password !== undefined || email !== undefined)) {
+        return reply.code(400).send({ error: 'Usa tu perfil (PATCH /api/auth/me) para cambiar tu correo o contraseña.' });
+      }
+
+      let revokeSessions = false;
 
       if (email !== undefined) {
         const normalizedEmail = email.toLowerCase().trim();
@@ -136,6 +155,7 @@ export const usersRoutes: FastifyPluginAsyncZod = async (app) => {
             return reply.code(409).send({ error: 'Ya existe otro usuario con este correo electrónico.' });
           }
           user.email = normalizedEmail;
+          revokeSessions = true;
         }
       }
 
@@ -144,6 +164,9 @@ export const usersRoutes: FastifyPluginAsyncZod = async (app) => {
       }
 
       if (role !== undefined || availableRoles !== undefined) {
+        if (user.id === request.user.id && request.user.role !== 'SUPERADMIN') {
+          return reply.code(403).send({ error: 'No puedes modificar tus propios roles.' });
+        }
         const nextRoles = resolveRequestedRoles(
           role as UserRole | undefined,
           availableRoles as UserRole[] | undefined
@@ -151,15 +174,23 @@ export const usersRoutes: FastifyPluginAsyncZod = async (app) => {
         if (nextRoles.includes('SUPERADMIN') && request.user.role !== 'SUPERADMIN') {
           return reply.code(403).send({ error: 'Solo un Superadmin puede asignar el rol de Superadmin.' });
         }
+        if (nextRoles.includes('ADMINISTRADOR') && request.user.role !== 'SUPERADMIN') {
+          return reply.code(403).send({ error: 'Solo un Superadmin puede asignar el rol de Administrador.' });
+        }
         if (user.id === request.user.id && !nextRoles.includes(request.user.role as UserRole)) {
           return reply.code(400).send({ error: 'No puedes quitarte el rol con el que estás conectado actualmente.' });
         }
         user.role = nextRoles[0];
         user.availableRoles = JSON.stringify(nextRoles);
+        revokeSessions = true;
       }
 
       if (password !== undefined) {
         user.passwordHash = await bcrypt.hash(password, 10);
+        revokeSessions = true;
+      }
+      if (revokeSessions) {
+        user.tokenVersion = Number(user.tokenVersion ?? 0) + 1;
       }
 
       await user.save();
@@ -197,6 +228,9 @@ export const usersRoutes: FastifyPluginAsyncZod = async (app) => {
       if (currentRoles.includes('SUPERADMIN') && request.user.role !== 'SUPERADMIN') {
         return reply.code(403).send({ error: 'Solo un Superadmin puede modificar a otro Superadmin.' });
       }
+      if (request.user.role !== 'SUPERADMIN' && currentRoles.includes('ADMINISTRADOR')) {
+        return reply.code(403).send({ error: 'Solo un Superadmin puede cambiar roles de un Administrador.' });
+      }
 
       const nextRoles = resolveRequestedRoles(
         role as UserRole | undefined,
@@ -205,12 +239,16 @@ export const usersRoutes: FastifyPluginAsyncZod = async (app) => {
       if (nextRoles.includes('SUPERADMIN') && request.user.role !== 'SUPERADMIN') {
         return reply.code(403).send({ error: 'Solo un Superadmin puede asignar el rol de Superadmin.' });
       }
+      if (nextRoles.includes('ADMINISTRADOR') && request.user.role !== 'SUPERADMIN') {
+        return reply.code(403).send({ error: 'Solo un Superadmin puede asignar el rol de Administrador.' });
+      }
       if (user.id === request.user.id && !nextRoles.includes(request.user.role as UserRole)) {
         return reply.code(400).send({ error: 'No puedes quitarte el rol con el que estás conectado actualmente.' });
       }
 
       user.role = nextRoles[0];
       user.availableRoles = JSON.stringify(nextRoles);
+      user.tokenVersion = Number(user.tokenVersion ?? 0) + 1;
       await user.save();
 
       return {
@@ -245,11 +283,16 @@ export const usersRoutes: FastifyPluginAsyncZod = async (app) => {
       if (user.id === request.user.id) {
         return reply.code(400).send({ error: 'No puedes desactivar tu propia cuenta.' });
       }
-      if (parseAvailableRoles(user).includes('SUPERADMIN') && request.user.role !== 'SUPERADMIN') {
+      const targetRoles = parseAvailableRoles(user);
+      if (targetRoles.includes('SUPERADMIN') && request.user.role !== 'SUPERADMIN') {
         return reply.code(403).send({ error: 'Solo un Superadmin puede modificar el estado de un Superadmin.' });
+      }
+      if (targetRoles.includes('ADMINISTRADOR') && request.user.role !== 'SUPERADMIN') {
+        return reply.code(403).send({ error: 'Solo un Superadmin puede modificar el estado de otro Administrador.' });
       }
 
       user.isActive = isActive;
+      user.tokenVersion = Number(user.tokenVersion ?? 0) + 1;
       await user.save();
 
       return {
@@ -279,8 +322,12 @@ export const usersRoutes: FastifyPluginAsyncZod = async (app) => {
       if (user.id === request.user.id) {
         return reply.code(400).send({ error: 'No puedes eliminar tu propia cuenta.' });
       }
-      if (parseAvailableRoles(user).includes('SUPERADMIN') && request.user.role !== 'SUPERADMIN') {
+      const targetRoles = parseAvailableRoles(user);
+      if (targetRoles.includes('SUPERADMIN') && request.user.role !== 'SUPERADMIN') {
         return reply.code(403).send({ error: 'Solo un Superadmin puede eliminar a un Superadmin.' });
+      }
+      if (targetRoles.includes('ADMINISTRADOR') && request.user.role !== 'SUPERADMIN') {
+        return reply.code(403).send({ error: 'Solo un Superadmin puede eliminar a otro Administrador.' });
       }
 
       await user.destroy();

@@ -1,6 +1,7 @@
 import { buildApp } from './app';
 import { env } from './config/env';
 import { connectDB } from './database/sequelize';
+import { ensureSchemaMigrations } from './database/migrate';
 import { ensureBootstrapAdmin } from './database/bootstrap';
 import { expireStaleReservations } from './utils/reservationLifecycle';
 
@@ -16,6 +17,7 @@ process.on('uncaughtException', (err) => {
 async function start() {
   try {
     await connectDB();
+    await ensureSchemaMigrations();
     await ensureBootstrapAdmin();
     const app = await buildApp();
 

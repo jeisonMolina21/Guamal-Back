@@ -23,9 +23,33 @@ import {
   canTransitionStatus,
   logReservationEvent,
 } from '../../utils/reservationLifecycle';
-import { isActiveStaffRequest, requireRole, STAFF_ROLES } from '../../middleware/auth';
+import { isActiveStaffRequest, isActiveUserRequest, requireRole, STAFF_ROLES, verifyJWT } from '../../middleware/auth';
 import { emitN8nEvent } from '../../utils/n8nWebhook';
 import { env } from '../../config/env';
+
+function sanitizePayments(payments: Payment[] | undefined) {
+  return (payments || []).map((p) => ({
+    id: p.id,
+    amount: Number(p.amount),
+    method: p.method,
+    status: p.status,
+    transactionId: p.transactionId,
+    createdAt: p.createdAt,
+  }));
+}
+
+async function resolveAssignedCabins(rawIds: string | null | undefined, primaryProp: Property | null | undefined) {
+  const ids = parseAssignedPropertyIds(rawIds, primaryProp?.id || null);
+  if (ids.length === 0) return [];
+  if (ids.length === 1 && primaryProp && primaryProp.id === ids[0]) {
+    return [{ id: primaryProp.id, name: primaryProp.name, imageUrl: primaryProp.imageUrl }];
+  }
+  const props = await Property.findAll({
+    where: { id: { [Op.in]: ids } },
+    attributes: ['id', 'name', 'imageUrl'],
+  });
+  return props.map((p) => ({ id: p.id, name: p.name, imageUrl: p.imageUrl }));
+}
 
 export const reservationsRoutes: FastifyPluginAsyncZod = async (app) => {
   app.get('/', {
@@ -54,32 +78,60 @@ export const reservationsRoutes: FastifyPluginAsyncZod = async (app) => {
     }
   });
 
-  app.get('/:identifier', {
+  // Authenticated client endpoint: list ONLY the logged-in user's own reservations
+  app.get('/mine', {
+    preHandler: [verifyJWT],
     schema: {
       tags: ['Reservations'],
-      summary: 'Get reservation by ID or Reservation Code',
-      params: z.object({ identifier: z.string() }),
+      summary: 'Get reservations owned by the authenticated user',
     },
   }, async (request, reply) => {
     try {
-      const { identifier } = request.params;
-      const include = [{ model: Property }, { model: Guest }, { model: Payment }];
-      let res = await Reservation.findOne({ where: { reservationCode: identifier }, include });
-      if (!res) {
-        res = await Reservation.findByPk(identifier, { include });
+      const userId = request.user.id;
+      const userEmail = request.user.email.toLowerCase().trim();
+      const matchingGuests = await Guest.findAll({
+        where: { email: userEmail },
+        attributes: ['id'],
+      });
+      const guestIds = matchingGuests.map((g) => g.id);
+
+      const orClauses: any[] = [{ userId }];
+      if (guestIds.length > 0) {
+        orClauses.push({ guestId: { [Op.in]: guestIds } });
       }
-      if (!res) {
-        return reply.code(404).send({ error: 'Reserva no encontrada.' });
-      }
-      const isStaff = await isActiveStaffRequest(request);
-      if (!isStaff) {
-        // Redact PII on public lookup by reservation code
+
+      const rows = await Reservation.findAll({
+        where: { [Op.or]: orClauses },
+        include: [
+          { model: Property, attributes: ['id', 'name', 'imageUrl'] },
+          { model: Payment },
+        ],
+        order: [['createdAt', 'DESC']],
+      });
+
+      const allAssignedIds = Array.from(
+        new Set(rows.flatMap((r) => parseAssignedPropertyIds(r.assignedPropertyIds, r.propertyId)))
+      );
+      const cabinRows =
+        allAssignedIds.length > 0
+          ? await Property.findAll({
+              where: { id: { [Op.in]: allAssignedIds } },
+              attributes: ['id', 'name', 'imageUrl'],
+            })
+          : [];
+      const cabinMap = new Map(cabinRows.map((p) => [p.id, { id: p.id, name: p.name, imageUrl: p.imageUrl }]));
+
+      return rows.map((res) => {
+        const assignedCabins = parseAssignedPropertyIds(res.assignedPropertyIds, res.propertyId)
+          .map((pid) => cabinMap.get(pid))
+          .filter(Boolean);
         return {
           id: res.id,
           reservationCode: res.reservationCode,
           propertyId: res.propertyId,
           property: res.property ? { id: res.property.id, name: res.property.name, imageUrl: res.property.imageUrl } : null,
           assignedPropertyIds: res.assignedPropertyIds,
+          assignedCabins,
           checkIn: res.checkIn,
           checkOut: res.checkOut,
           guestsCount: res.guestsCount,
@@ -88,6 +140,63 @@ export const reservationsRoutes: FastifyPluginAsyncZod = async (app) => {
           balanceDue: res.balanceDue,
           status: res.status,
           expiresAt: res.expiresAt,
+          createdAt: res.createdAt,
+          payments: sanitizePayments(res.payments),
+        };
+      });
+    } catch (err) {
+      request.log.error(err);
+      return reply.code(500).send({ error: 'Error al consultar tus reservas.' });
+    }
+  });
+
+  app.get('/:identifier', {
+    config: {
+      rateLimit: { max: 20, timeWindow: '1 minute' },
+    },
+    schema: {
+      tags: ['Reservations'],
+      summary: 'Get reservation by ID or Reservation Code',
+      params: z.object({ identifier: z.string() }),
+    },
+  }, async (request, reply) => {
+    try {
+      const rawId = request.params.identifier.trim();
+      const include = [{ model: Property }, { model: Guest }, { model: Payment }];
+      let res = await Reservation.findOne({ where: { reservationCode: rawId.toUpperCase() }, include });
+      if (!res) {
+        res = await Reservation.findByPk(rawId, { include });
+      }
+      if (!res) {
+        return reply.code(404).send({ error: 'Reserva no encontrada.' });
+      }
+      const isUser = await isActiveUserRequest(request);
+      const isStaff = isUser && (STAFF_ROLES as readonly string[]).includes(request.user.role);
+      const ownerEmail = res.guest?.email?.trim().toLowerCase();
+      const isOwner =
+        isUser &&
+        ((res.userId && res.userId === request.user.id) ||
+          (ownerEmail && request.user.email.toLowerCase() === ownerEmail));
+
+      if (!isStaff) {
+        const assignedCabins = await resolveAssignedCabins(res.assignedPropertyIds, res.property);
+        // Public lookup stays redacted; authenticated owner also receives own safe payment summary
+        return {
+          id: res.id,
+          reservationCode: res.reservationCode,
+          propertyId: res.propertyId,
+          property: res.property ? { id: res.property.id, name: res.property.name, imageUrl: res.property.imageUrl } : null,
+          assignedPropertyIds: res.assignedPropertyIds,
+          assignedCabins,
+          checkIn: res.checkIn,
+          checkOut: res.checkOut,
+          guestsCount: res.guestsCount,
+          totalPrice: res.totalPrice,
+          depositRequired: res.depositRequired,
+          balanceDue: res.balanceDue,
+          status: res.status,
+          expiresAt: res.expiresAt,
+          ...(isOwner ? { payments: sanitizePayments(res.payments) } : {}),
         };
       }
       const auditLogs = await ReservationAuditLog.findAll({
@@ -141,6 +250,10 @@ export const reservationsRoutes: FastifyPluginAsyncZod = async (app) => {
       source,
       notes,
     } = request.body;
+
+    const isUserAuth = await isActiveUserRequest(request);
+    const isStaffCreator = isUserAuth && (STAFF_ROLES as readonly string[]).includes(request.user.role);
+    const linkedUserId = isUserAuth && !isStaffCreator ? request.user.id : null;
 
     const checkInStr = checkInDate.trim().split('T')[0];
     const checkOutStr = checkOutDate.trim().split('T')[0];
@@ -439,6 +552,7 @@ export const reservationsRoutes: FastifyPluginAsyncZod = async (app) => {
               propertyId: primaryPropertyId,
               assignedPropertyIds: assignedIds,
               guestId: guestRecord.id,
+              userId: linkedUserId,
               status: 'PENDIENTE',
               checkIn: checkInStr,
               checkOut: checkOutStr,
@@ -447,7 +561,7 @@ export const reservationsRoutes: FastifyPluginAsyncZod = async (app) => {
               depositRequired,
               balanceDue: totalPrice,
               expiresAt,
-              source: 'WEB_DIRECT',
+              source: isStaffCreator ? source || 'ADMIN' : 'WEB_DIRECT',
               notes: [notes?.trim(), autoNotes].filter(Boolean).join(' | ') || null,
             },
             { transaction: t }
@@ -459,7 +573,7 @@ export const reservationsRoutes: FastifyPluginAsyncZod = async (app) => {
               action: 'CREATED',
               fromStatus: null,
               toStatus: 'PENDIENTE',
-              actor: source || 'WEB_DIRECT',
+              actor: isStaffCreator ? request.user.role : 'WEB_DIRECT',
               metadata: {
                 nights,
                 discountApplied,
@@ -520,6 +634,9 @@ export const reservationsRoutes: FastifyPluginAsyncZod = async (app) => {
 
   // Cancel reservation with automatic cancellation policy calculation & audit log
   app.post('/:id/cancel', {
+    config: {
+      rateLimit: { max: 15, timeWindow: '1 minute' },
+    },
     schema: {
       tags: ['Reservations'],
       summary: 'Cancel a reservation applying the cancellation policy',
@@ -534,7 +651,8 @@ export const reservationsRoutes: FastifyPluginAsyncZod = async (app) => {
       const { id } = request.params;
       const reason = request.body?.reason?.trim();
       const guestEmail = request.body?.guestEmail?.trim().toLowerCase();
-      const isStaff = await isActiveStaffRequest(request);
+      const isUser = await isActiveUserRequest(request);
+      const isStaff = isUser && (STAFF_ROLES as readonly string[]).includes(request.user.role);
       const actor = isStaff ? request.user.role : 'GUEST';
 
       const outcome = await sequelize.transaction(async (t) => {
@@ -542,7 +660,7 @@ export const reservationsRoutes: FastifyPluginAsyncZod = async (app) => {
           { model: Guest },
           { model: Property, attributes: ['id', 'name', 'imageUrl'] },
         ];
-        let reservation = await Reservation.findByPk(id, { include, transaction: t, lock: t.LOCK.UPDATE });
+        let reservation = await Reservation.findByPk(id.trim(), { include, transaction: t, lock: t.LOCK.UPDATE });
         if (!reservation) {
           reservation = await Reservation.findOne({
             where: { reservationCode: id.trim().toUpperCase() },
@@ -553,14 +671,18 @@ export const reservationsRoutes: FastifyPluginAsyncZod = async (app) => {
         }
         if (!reservation) return { error: { code: 404, message: 'Reserva no encontrada.' } };
 
-        // Unauthenticated guests must verify email ownership before canceling
+        // Non-staff callers must either own the reservation via JWT or confirm guestEmail
         if (!isStaff) {
           const ownerEmail = reservation.guest?.email?.trim().toLowerCase();
-          if (!guestEmail || !ownerEmail || guestEmail !== ownerEmail) {
+          const isOwnerJwt =
+            isUser &&
+            ((reservation.userId && reservation.userId === request.user.id) ||
+              (ownerEmail && request.user.email.toLowerCase() === ownerEmail));
+          if (!isOwnerJwt && (!guestEmail || !ownerEmail || guestEmail !== ownerEmail)) {
             return {
               error: {
                 code: 403,
-                message: 'Debes confirmar el correo electrónico asociado a la reserva para cancelarla.',
+                message: 'Debes confirmar el correo electrónico asociado a la reserva o iniciar sesión como titular para cancelarla.',
               },
             };
           }

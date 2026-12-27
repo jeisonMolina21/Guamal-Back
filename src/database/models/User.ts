@@ -80,6 +80,13 @@ export class User extends Model {
   declare isActive: boolean;
 
   @Column({
+    type: DataType.INTEGER,
+    allowNull: false,
+    defaultValue: 0,
+  })
+  declare tokenVersion: number;
+
+  @Column({
     type: DataType.DATE,
     allowNull: true,
   })

@@ -6,16 +6,21 @@ export { STAFF_ROLES, ADMIN_ROLES };
 
 async function verifyActiveUser(request: FastifyRequest): Promise<User | null> {
   await request.jwtVerify();
-  const payload = request.user as { id?: string; role?: string; purpose?: string };
+  const payload = request.user as { id?: string; role?: string; purpose?: string; tv?: number };
   if (!payload?.id) return null;
 
-  // Reject short-lived role selection tokens on all normal endpoints
-  if (payload.purpose === 'role_select') return null;
+  // Strict allowlist: only normal session tokens are accepted on API endpoints
+  if (payload.purpose !== 'session') return null;
 
   const user = await User.findByPk(payload.id, {
-    attributes: ['id', 'role', 'availableRoles', 'email', 'name', 'isActive'],
+    attributes: ['id', 'role', 'availableRoles', 'email', 'name', 'isActive', 'tokenVersion'],
   });
   if (!user || !user.isActive) return null;
+
+  // Reject tokens revoked by logout, password/email change, or role modification
+  if (Number(payload.tv ?? 0) !== Number(user.tokenVersion ?? 0)) {
+    return null;
+  }
 
   const availableRoles = parseAvailableRoles(user);
   const claimedRole = payload.role as UserRole | undefined;
@@ -63,23 +68,47 @@ export function requireRole(allowedRoles: readonly string[]) {
 }
 
 /**
- * Silently checks whether the incoming request carries a valid active staff JWT.
- * Used on dual-mode endpoints (e.g. GET /properties?all=true, GET /reservations/:code).
+ * Silently checks whether the incoming request carries a valid active JWT (any role, incl. USUARIO).
+ * Populates request.user when valid; returns false without sending a response otherwise.
  */
-export async function isActiveStaffRequest(request: FastifyRequest): Promise<boolean> {
+export async function isActiveUserRequest(request: FastifyRequest): Promise<boolean> {
   const auth = request.headers.authorization;
   if (!auth || !auth.startsWith('Bearer ')) return false;
   try {
     const user = await verifyActiveUser(request);
-    return Boolean(user && (STAFF_ROLES as readonly string[]).includes(request.user.role));
+    return Boolean(user);
   } catch {
     return false;
   }
 }
 
+/**
+ * Silently checks whether the incoming request carries a valid active staff JWT.
+ * Used on dual-mode endpoints (e.g. GET /properties?all=true, GET /reservations/:code).
+ */
+export async function isActiveStaffRequest(request: FastifyRequest): Promise<boolean> {
+  const ok = await isActiveUserRequest(request);
+  return ok && (STAFF_ROLES as readonly string[]).includes(request.user.role);
+}
+
 declare module '@fastify/jwt' {
   interface FastifyJWT {
-    payload: { id: string; role: string; email: string; name?: string; purpose?: 'session' | 'role_select' };
-    user: { id: string; role: string; availableRoles?: UserRole[]; email: string; name?: string; purpose?: 'session' | 'role_select' };
+    payload: {
+      id: string;
+      role: string;
+      email: string;
+      name?: string;
+      purpose?: 'session' | 'role_select';
+      tv?: number;
+    };
+    user: {
+      id: string;
+      role: string;
+      availableRoles?: UserRole[];
+      email: string;
+      name?: string;
+      purpose?: 'session' | 'role_select';
+      tv?: number;
+    };
   }
 }

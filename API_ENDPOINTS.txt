@@ -7,10 +7,11 @@ Formato:             JSON (Content-Type: application/json)
 Autenticacion:       Header -> Authorization: Bearer <JWT>
 Roles validos:       USUARIO | RECEPCIONISTA | ADMINISTRADOR | SUPERADMIN
 Grupos de permisos:  PUBLICO (sin token)
-                     AUTH    (cualquier sesion activa valida)
+                     AUTH    (cualquier sesion activa valida: USUARIO o STAFF)
+                     OWNER   (dueno de la reserva por JWT o guestEmail coincidente)
                      STAFF   (RECEPCIONISTA, ADMINISTRADOR, SUPERADMIN)
                      ADMIN   (ADMINISTRADOR, SUPERADMIN)
-                     SUPER   (solo SUPERADMIN para otorgar/editar/eliminar SUPERADMIN)
+                     SUPER   (solo SUPERADMIN para ver/crear/editar/eliminar SUPERADMIN o ADMINISTRADOR)
 Zona horaria:        America/Bogota (UTC-5)
 Swagger (solo dev):  GET http://localhost:3000/docs
 
@@ -38,11 +39,27 @@ POST   /api/auth/login
                  de sesion (24h). Si tiene varios roles devuelve requiresRoleSelection: true
                  y selectionToken (5 min, no utilizable en endpoints protegidos).
 
+POST   /api/auth/register
+       Acceso: PUBLICO (rate limit: 10 req/min)
+       Body:   { name, email, password (min 8, max 128) }
+       Que hace: Crea una cuenta de cliente (siempre rol USUARIO) y retorna JWT de sesion (24h).
+
 POST   /api/auth/select-role
        Acceso: selectionToken en body o Bearer JWT de sesion activa (rate limit: 15 req/min)
-       Body:   { role, selectionToken? }
+       Body:   { role, selectionToken?, password? }
        Que hace: Finaliza el inicio de sesion con el rol elegido o cambia el rol activo
-                 en vivo sin cerrar sesion. Emite un JWT de sesion (24h) limitado a ese rol.
+                 en vivo. Si sube a un rol de mayor prioridad desde una sesion activa,
+                 exige password (step-up auth).
+
+PATCH  /api/auth/me
+       Acceso: AUTH (verifyJWT, rate limit: 15 req/min)
+       Body:   { name?, email?, currentPassword?, newPassword? (min 8, max 128) }
+       Que hace: Actualiza perfil propio. Cambiar correo o contrasena exige currentPassword,
+                 incrementa tokenVersion (revoca sesiones previas) y emite nuevo JWT.
+
+POST   /api/auth/logout
+       Acceso: AUTH (verifyJWT)
+       Que hace: Incrementa tokenVersion para revocar inmediatamente todas las sesiones JWT del usuario.
 
 GET    /api/auth/me
        Acceso: AUTH (verifyJWT)
@@ -52,10 +69,11 @@ GET    /api/auth/me
 3. PROPIEDADES / CABANAS (/api/properties)
 ================================================================================
 GET    /api/properties
-       Acceso: PUBLICO (?all=true requiere ADMIN para ver cabanas inactivas/mantenimiento)
+       Acceso: PUBLICO (?all=true requiere STAFF en solo lectura: anon=401, USUARIO=403)
        Query:  guests?, checkIn? (YYYY-MM-DD), checkOut? (YYYY-MM-DD), all? (true|false)
        Que hace: Lista cabanas activas disponibles en tiempo real descontando reservas
-                 vigentes y bloqueos manuales.
+                 vigentes y bloqueos manuales. Con ?all=true (STAFF) lista todas para
+                 calendario y reservas (escritura sigue siendo exclusiva de ADMIN).
 
 GET    /api/properties/availability-calendar
        Acceso: PUBLICO (cero PII)
@@ -65,7 +83,7 @@ GET    /api/properties/availability-calendar
                  calendario visual de reservas.
 
 GET    /api/properties/:id
-       Acceso: PUBLICO
+       Acceso: PUBLICO (cabanas INACTIVA/MANTENIMIENTO devuelven 404 salvo STAFF)
        Que hace: Obtiene el detalle de una cabana por su ID.
 
 POST   /api/properties
@@ -87,22 +105,29 @@ DELETE /api/properties/:id
 ================================================================================
 GET    /api/reservations
        Acceso: STAFF
+       Query:  status?
        Que hace: Lista todas las reservas con huesped, cabanas, pagos y trazabilidad.
 
+GET    /api/reservations/mine
+       Acceso: AUTH (verifyJWT)
+       Que hace: Lista UNICAMENTE las reservas del usuario autenticado (por userId o correo
+                 coincidente) con assignedCabins y resumen seguro de pagos (sin auditLogs).
+
 GET    /api/reservations/:identifier
-       Acceso: DUAL (PUBLICO por codigo sin PII | STAFF con PII y auditLogs)
-       Que hace: Consulta una reserva por ID o codigo VMCJ-XXXXXX. Sin JWT de staff
-                 oculta datos personales del huesped y logs internos.
+       Acceso: DUAL (PUBLICO sin PII | OWNER con assignedCabins y resumen pagos | STAFF completo + auditLogs)
+       Que hace: Consulta una reserva por ID o codigo VMCJ-XXXXXX (insensible a mayusculas,
+                 rate limit: 20 req/min). Sin JWT de titular/staff oculta PII y pagos.
 
 POST   /api/reservations
-       Acceso: PUBLICO (rate limit: 20 req/min)
-       Body:   { propertyId? | propertyIds?, autoCombine?, packageSlug?, checkInDate, checkOutDate, guestsCount, guest: { name, email, phone, documentId?, cityOrigin? }, source?, notes? }
+       Acceso: PUBLICO (rate limit: 20 req/min; si hay JWT de USUARIO vincula userId automaticamente)
+       Body:   { propertyId? | propertyIds?, autoCombine?, packageSlug?, checkInDate, checkOutDate, guestsCount, guest: { name, email, phone, documentId?, cityOrigin? }, source?, notes? (max 1000) }
        Que hace: Crea una reserva con validacion estricta de fechas (America/Bogota),
                  bloqueos, descuentos por paquete, bloqueo transaccional anti-overbooking,
                  expiracion temporal de 30 min (PENDIENTE) y evento webhook n8n.
+                 El actor de auditoria se fuerza a WEB_DIRECT salvo STAFF autenticado.
 
 POST   /api/reservations/:id/cancel
-       Acceso: DUAL (Huesped debe enviar guestEmail coincidente | STAFF sin restriccion)
+       Acceso: DUAL (OWNER por JWT | anonimo con guestEmail coincidente | STAFF sin restriccion; rate limit: 15 req/min)
        Body:   { reason?, guestEmail? }
        Que hace: Cancela la reserva calculando automaticamente la politica de reembolso
                  (>=72h: 100%, 24-72h: 50%, <24h: 0%), libera inventario y dispara webhook n8n.
@@ -117,18 +142,18 @@ PUT    /api/reservations/:id/status
 5. PAGOS Y PASARELA WOMPI (/api/payments)
 ================================================================================
 GET    /api/payments/config
-       Acceso: PUBLICO
-       Que hace: Indica si Wompi esta activo (wompi|manual), clave publica (si aplica) e
-                 instrucciones publicas de transferencia (Bancolombia / Nequi / Daviplata).
+       Acceso: DUAL (PUBLICO: modo wompi|manual, publicKey y manualTransferEnabled | STAFF: incluye datos bancarios)
+       Que hace: Indica si Wompi esta activo sin exponer cuentas bancarias a anonimos.
 
 POST   /api/payments/checkout
-       Acceso: PUBLICO (rate limit: 20 req/min)
-       Body:   { reservationId (ID o codigo VMCJ-XXXXXX), paymentOption? ("DEPOSIT"|"FULL", default "DEPOSIT") }
-       Que hace: Inicializa el pago del anticipo o saldo total. En modo Wompi firma la
-                 integridad SHA-256; sin llaves Wompi opera en modo transferencia manual.
+       Acceso: DUAL (OWNER por JWT | anonimo con guestEmail coincidente | STAFF; rate limit: 20 req/min)
+       Body:   { reservationId (ID o codigo VMCJ-XXXXXX), paymentOption? ("DEPOSIT"|"FULL"), guestEmail? }
+       Que hace: Inicializa el pago del anticipo o saldo total tras verificar propiedad de la
+                 reserva. En modo Wompi firma integridad SHA-256; sin llaves Wompi opera en
+                 modo transferencia manual devolviendo cuentas e instrucciones.
 
 POST   /api/payments/wompi/webhook
-       Acceso: FIRMA WOMPI (x-event-checksum verificada con WOMPI_EVENTS_SECRET)
+       Acceso: FIRMA WOMPI (x-event-checksum verificada con WOMPI_EVENTS_SECRET; acepta body.signature.checksum)
        Que hace: Recibe eventos transaction.updated de Wompi de forma idempotente, valida
                  monto en centavos, confirma pago/reserva y dispara webhook n8n payment.approved.
 
@@ -137,19 +162,18 @@ GET    /api/payments
        Que hace: Lista todos los registros de pago persistidos en MariaDB.
 
 POST   /api/payments
-       Acceso: STAFF
-       Body:   { reservationId, amount, method?, status?, transactionId?, receiptUrl? }
-       Que hace: Registra un pago manual (transferencia, efectivo, etc.) y sincroniza saldo y
-                 estado de la reserva.
+       Acceso: STAFF (RECEPCIONISTA solo puede crear status=PENDIENTE; ADMIN puede APROBADO/REEMBOLSADO)
+       Body:   { reservationId, amount, method?, status?, transactionId?, receiptUrl? (https:// o /uploads/) }
+       Que hace: Registra un pago manual (bloquea reservas CANCELADA) y sincroniza saldo y estado.
 
 PUT    /api/payments/:id/status
-       Acceso: STAFF
+       Acceso: ADMIN (ADMINISTRADOR, SUPERADMIN)
        Body:   { status (PENDIENTE|APROBADO|RECHAZADO|REEMBOLSADO) }
-       Que hace: Actualiza el estado de un pago, recalcula saldo/reserva y dispara n8n si pasa
-                 a APROBADO.
+       Que hace: Actualiza el estado respetando transiciones (PENDIENTE->APROBADO|RECHAZADO,
+                 APROBADO->REEMBOLSADO, RECHAZADO->PENDIENTE), recalcula saldo y dispara n8n.
 
 POST   /api/payments/:id/refund
-       Acceso: STAFF
+       Acceso: ADMIN (ADMINISTRADOR, SUPERADMIN)
        Body:   { reason? }
        Que hace: Marca un pago APROBADO como REEMBOLSADO, audita y sincroniza el saldo de la reserva.
 
@@ -191,7 +215,7 @@ PUT    /api/guests/:id
        Que hace: Actualiza datos de contacto o notas (los totales financieros los calcula el servidor).
 
 DELETE /api/guests/:id
-       Acceso: STAFF
+       Acceso: ADMIN (ADMINISTRADOR, SUPERADMIN; 409 si tiene reservas vinculadas)
        Que hace: Elimina un registro de huesped por ID.
 
 ================================================================================
@@ -215,20 +239,21 @@ PUT    /api/inquiries/:id
 9. PAQUETES Y PROMOCIONES (/api/packages)
 ================================================================================
 GET    /api/packages
-       Acceso: PUBLICO (?all=true requiere ADMIN)
+       Acceso: PUBLICO (?all=true requiere ADMIN: anon=401, no-ADMIN=403)
        Que hace: Lista paquetes/promociones activos aplicables en reservas.
 
 GET    /api/packages/:identifier
-       Acceso: PUBLICO
+       Acceso: PUBLICO (inactivos solo visibles para ADMIN)
        Que hace: Obtiene un paquete activo por slug o ID.
 
 POST   /api/packages
        Acceso: ADMIN
-       Body:   { title, slug, description?, discountPercentage, minNights?, minGuests?, startDate?, endDate?, isActive? }
+       Body:   { title, slug, description?, discountPercentage, fixedPrice?, bannerImage?, minNights?, minGuests?, startDate?, endDate?, isActive? }
        Que hace: Crea un paquete o codigo promocional.
 
 PUT    /api/packages/:id
        Acceso: ADMIN
+       Body:   Campos parciales (con validacion de fechas YYYY-MM-DD y endDate >= startDate)
        Que hace: Edita o activa/desactiva un paquete existente.
 
 ================================================================================
@@ -253,40 +278,39 @@ PUT    /api/settings/:key
 11. USUARIOS Y EQUIPO (/api/users)
 ================================================================================
 GET    /api/users
-       Acceso: ADMIN
-       Que hace: Lista todas las cuentas de usuarios/staff (nunca devuelve passwordHash).
+       Acceso: ADMIN (ADMINISTRADOR no ve cuentas SUPERADMIN)
+       Que hace: Lista cuentas de usuarios/staff (nunca devuelve passwordHash).
 
 POST   /api/users
-       Acceso: ADMIN (otorgar SUPERADMIN requiere SUPERADMIN)
-       Body:   { name, email, password (min 8), role?, availableRoles? }
+       Acceso: ADMIN (crear SUPERADMIN o ADMINISTRADOR requiere SUPERADMIN)
+       Body:   { name, email, password (min 8, max 128), role?, availableRoles? }
        Que hace: Crea un nuevo usuario con uno o varios roles seleccionables.
 
 PUT    /api/users/:id
-       Acceso: ADMIN (modificar/otorgar SUPERADMIN requiere SUPERADMIN)
-       Body:   { name?, email?, password? (min 8), role?, availableRoles? }
-       Que hace: Edita perfil, roles permitidos y opcionalmente restablece contrasena.
+       Acceso: ADMIN (modificar SUPERADMIN o ADMINISTRADOR ajeno requiere SUPERADMIN; correo/clave propios via PATCH /api/auth/me)
+       Body:   { name?, email?, password? (min 8, max 128), role?, availableRoles? }
+       Que hace: Edita perfil, roles permitidos y opcionalmente restablece contrasena (revoca sesiones JWT previas).
 
 PUT    /api/users/:id/role
-       Acceso: ADMIN (modificar/otorgar SUPERADMIN requiere SUPERADMIN)
+       Acceso: ADMIN (cambiar roles de/a SUPERADMIN o ADMINISTRADOR requiere SUPERADMIN)
        Body:   { role?, availableRoles? }
-       Que hace: Actualiza el rol o lista de roles del usuario. Impide quitarse el rol activo propio.
+       Que hace: Actualiza el rol o lista de roles del usuario y revoca sesiones previas.
 
 PUT    /api/users/:id/status
-       Acceso: ADMIN (modificar SUPERADMIN requiere SUPERADMIN)
+       Acceso: ADMIN (gestionar SUPERADMIN o ADMINISTRADOR requiere SUPERADMIN)
        Body:   { isActive: boolean }
-       Que hace: Activa o desactiva una cuenta. Impide desactivarse a si mismo.
+       Que hace: Activa o desactiva una cuenta y revoca sus sesiones activas. Impide desactivarse a si mismo.
 
 DELETE /api/users/:id
-       Acceso: ADMIN (eliminar SUPERADMIN requiere SUPERADMIN)
+       Acceso: ADMIN (eliminar SUPERADMIN o ADMINISTRADOR requiere SUPERADMIN)
        Que hace: Elimina una cuenta. Impide eliminarse a si mismo.
 
 ================================================================================
 12. DASHBOARD ADMINISTRATIVO (/api/admin)
 ================================================================================
 GET    /api/admin/dashboard
-       Acceso: STAFF
-       Que hace: Retorna metricas agregadas reales (ingresos, ocupacion, llegadas recientes
-                 y tendencia de facturacion).
+       Acceso: STAFF (RECEPCIONISTA recibe restrictedFinancials: true sin ingresos/tendencia)
+       Que hace: Retorna metricas agregadas reales (ocupacion, llegadas recientes y, solo para ADMIN, ingresos y tendencia).
 
 ================================================================================
 13. CARGA DE IMAGENES (/api/upload)

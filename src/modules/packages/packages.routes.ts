@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { Package } from '../../database/models/Package';
 import { UniqueConstraintError } from 'sequelize';
 import { isValidIsoDate } from '../../utils/dates';
-import { ADMIN_ROLES, isActiveStaffRequest, requireRole } from '../../middleware/auth';
+import { ADMIN_ROLES, isActiveUserRequest, requireRole } from '../../middleware/auth';
 
 export const packagesRoutes: FastifyPluginAsyncZod = async (app) => {
   app.get('/', {
@@ -18,11 +18,11 @@ export const packagesRoutes: FastifyPluginAsyncZod = async (app) => {
     try {
       const wantAll = request.query.all === 'true';
       if (wantAll) {
-        const isStaff = await isActiveStaffRequest(request);
-        if (!isStaff) {
+        const isUser = await isActiveUserRequest(request);
+        if (!isUser) {
           return reply.code(401).send({ error: 'No autorizado para listar paquetes inactivos.' });
         }
-        if (request.user?.role !== 'SUPERADMIN' && request.user?.role !== 'ADMINISTRADOR') {
+        if (!(ADMIN_ROLES as readonly string[]).includes(request.user.role)) {
           return reply.code(403).send({ error: 'Acceso denegado: solo administradores.' });
         }
         return await Package.findAll({ order: [['createdAt', 'DESC']] });
@@ -51,8 +51,11 @@ export const packagesRoutes: FastifyPluginAsyncZod = async (app) => {
       if (!pkg) pkg = await Package.findByPk(identifier);
       if (!pkg) return reply.code(404).send({ error: 'Package not found' });
 
-      if (!pkg.isActive && !(await isActiveStaffRequest(request))) {
-        return reply.code(404).send({ error: 'Package not found' });
+      if (!pkg.isActive) {
+        const isUser = await isActiveUserRequest(request);
+        if (!isUser || !(ADMIN_ROLES as readonly string[]).includes(request.user.role)) {
+          return reply.code(404).send({ error: 'Package not found' });
+        }
       }
       return pkg;
     } catch (error) {
@@ -128,6 +131,18 @@ export const packagesRoutes: FastifyPluginAsyncZod = async (app) => {
     try {
       const pkg = await Package.findByPk(request.params.id);
       if (!pkg) return reply.code(404).send({ error: 'Package not found' });
+
+      const nextStart = request.body.startDate ?? pkg.startDate;
+      const nextEnd = request.body.endDate ?? pkg.endDate;
+      if (nextStart && !isValidIsoDate(nextStart)) {
+        return reply.code(400).send({ error: 'startDate debe tener formato YYYY-MM-DD.' });
+      }
+      if (nextEnd && !isValidIsoDate(nextEnd)) {
+        return reply.code(400).send({ error: 'endDate debe tener formato YYYY-MM-DD.' });
+      }
+      if (nextStart && nextEnd && nextEnd < nextStart) {
+        return reply.code(400).send({ error: 'endDate no puede ser anterior a startDate.' });
+      }
 
       await pkg.update(request.body);
       return { success: true, package: pkg };

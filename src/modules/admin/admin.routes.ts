@@ -120,10 +120,13 @@ export const adminRoutes: FastifyPluginAsyncZod = async (app) => {
         });
       }
 
+      const isAdmin = request.user.role === 'SUPERADMIN' || request.user.role === 'ADMINISTRADOR';
+
       return {
         reservationsToday,
         checkinsToday,
-        monthlyRevenue: Math.round(monthlyRevenue),
+        monthlyRevenue: isAdmin ? Math.round(monthlyRevenue) : null,
+        restrictedFinancials: !isAdmin,
         occupancyRate: Math.round(occupancyRate),
         totalGuests,
         totalInquiries,
@@ -132,7 +135,7 @@ export const adminRoutes: FastifyPluginAsyncZod = async (app) => {
         occupiedProperties,
         recentArrivals: recentReservations,
         properties: allProperties,
-        revenueTrend,
+        revenueTrend: isAdmin ? revenueTrend : [],
       };
     } catch (error) {
       request.log.error(error);

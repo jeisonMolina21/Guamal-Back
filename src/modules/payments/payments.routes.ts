@@ -17,8 +17,22 @@ import {
   mapWompiTransactionStatus,
   verifyWompiWebhookChecksum,
 } from './wompi.service';
-import { requireRole, STAFF_ROLES } from '../../middleware/auth';
+import { ADMIN_ROLES, isActiveStaffRequest, isActiveUserRequest, requireRole, STAFF_ROLES } from '../../middleware/auth';
 import { emitN8nEvent } from '../../utils/n8nWebhook';
+
+const ALLOWED_PAYMENT_TRANSITIONS: Record<string, string[]> = {
+  PENDIENTE: ['APROBADO', 'RECHAZADO'],
+  APROBADO: ['REEMBOLSADO'],
+  RECHAZADO: ['PENDIENTE'],
+  REEMBOLSADO: [],
+};
+
+function isSafeReceiptUrl(url?: string): boolean {
+  if (!url) return true;
+  const trimmed = url.trim();
+  if (!trimmed) return true;
+  return /^\/uploads\/[a-zA-Z0-9._-]+$/.test(trimmed) || /^https:\/\/[^\s]+$/i.test(trimmed);
+}
 
 export const paymentsRoutes: FastifyPluginAsyncZod = async (app) => {
   // Public payment gateway configuration (safe keys only — never secrets)
@@ -27,8 +41,18 @@ export const paymentsRoutes: FastifyPluginAsyncZod = async (app) => {
       tags: ['Payments'],
       summary: 'Get active payment gateway mode and public transfer instructions',
     },
-  }, async () => {
+  }, async (request) => {
     const wompiEnabled = isWompiConfigured();
+    const isStaff = await isActiveStaffRequest(request);
+    if (!isStaff) {
+      return {
+        gateway: wompiEnabled ? 'wompi' : 'manual',
+        wompiEnv: wompiEnabled ? env.WOMPI_ENV : null,
+        publicKey: wompiEnabled ? env.WOMPI_PUBLIC_KEY.trim() : null,
+        manualTransferEnabled: !wompiEnabled,
+      };
+    }
+
     const bankSettings = await SystemSetting.findAll({
       where: { key: ['payment_bancolombia', 'payment_nequi_daviplata'] },
     });
@@ -38,6 +62,7 @@ export const paymentsRoutes: FastifyPluginAsyncZod = async (app) => {
       gateway: wompiEnabled ? 'wompi' : 'manual',
       wompiEnv: wompiEnabled ? env.WOMPI_ENV : null,
       publicKey: wompiEnabled ? env.WOMPI_PUBLIC_KEY.trim() : null,
+      manualTransferEnabled: !wompiEnabled,
       bankTransfer: {
         bancolombia: map.get('payment_bancolombia') || null,
         nequiDaviplata: map.get('payment_nequi_daviplata') || null,
@@ -54,24 +79,28 @@ export const paymentsRoutes: FastifyPluginAsyncZod = async (app) => {
       tags: ['Payments'],
       summary: 'Initialize payment checkout for a reservation (deposit or full balance)',
       body: z.object({
-        reservationId: z.string(),
+        reservationId: z.string().min(1),
         paymentOption: z.enum(['DEPOSIT', 'FULL']).default('DEPOSIT'),
+        guestEmail: z.string().trim().email().optional(),
       }),
     },
   }, async (request, reply) => {
     try {
       const { reservationId, paymentOption } = request.body;
+      const providedEmail = request.body.guestEmail?.trim().toLowerCase();
+      const isUser = await isActiveUserRequest(request);
+      const isStaff = isUser && (STAFF_ROLES as readonly string[]).includes(request.user.role);
 
       const outcome = await sequelize.transaction(async (t) => {
         const include = [{ model: Guest }];
-        let reservation = await Reservation.findByPk(reservationId, {
+        let reservation = await Reservation.findByPk(reservationId.trim(), {
           include,
           transaction: t,
           lock: t.LOCK.UPDATE,
         });
         if (!reservation) {
           reservation = await Reservation.findOne({
-            where: { reservationCode: reservationId },
+            where: { reservationCode: reservationId.trim().toUpperCase() },
             include,
             transaction: t,
             lock: t.LOCK.UPDATE,
@@ -79,6 +108,22 @@ export const paymentsRoutes: FastifyPluginAsyncZod = async (app) => {
         }
         if (!reservation) {
           return { error: { code: 404, message: 'Reserva no encontrada.' } };
+        }
+
+        const ownerEmail = reservation.guest?.email?.trim().toLowerCase();
+        const isOwnerJwt =
+          isUser &&
+          ((reservation.userId && reservation.userId === request.user.id) ||
+            (ownerEmail && request.user.email.toLowerCase() === ownerEmail));
+        const emailMatches = Boolean(providedEmail && ownerEmail && providedEmail === ownerEmail);
+
+        if (!isStaff && !isOwnerJwt && !emailMatches) {
+          return {
+            error: {
+              code: 403,
+              message: 'Confirma el correo electrónico asociado a la reserva o inicia sesión para pagar.',
+            },
+          };
         }
         if (reservation.status === 'CANCELADA') {
           return { error: { code: 409, message: 'Esta reserva ya fue cancelada.' } };
@@ -307,9 +352,9 @@ export const paymentsRoutes: FastifyPluginAsyncZod = async (app) => {
     }
   });
 
-  // Refund an approved payment (Staff/Admin)
+  // Refund an approved payment (Admin only)
   app.post('/:id/refund', {
-    preHandler: [requireRole(STAFF_ROLES)],
+    preHandler: [requireRole(ADMIN_ROLES)],
     schema: {
       tags: ['Payments'],
       summary: 'Mark an approved payment as refunded and sync reservation balance',
@@ -398,6 +443,16 @@ export const paymentsRoutes: FastifyPluginAsyncZod = async (app) => {
     },
   }, async (request, reply) => {
     try {
+      const isAdmin = (ADMIN_ROLES as readonly string[]).includes(request.user.role);
+      if (!isAdmin && request.body.status !== 'PENDIENTE') {
+        return reply.code(403).send({
+          error: 'Solo un Administrador puede registrar pagos aprobados o reembolsados directamente.',
+        });
+      }
+      if (!isSafeReceiptUrl(request.body.receiptUrl)) {
+        return reply.code(400).send({ error: 'La URL del comprobante debe iniciar con https:// o /uploads/.' });
+      }
+
       const outcome = await sequelize.transaction(async (t) => {
         const reservation = await Reservation.findByPk(request.body.reservationId, {
           transaction: t,
@@ -405,6 +460,9 @@ export const paymentsRoutes: FastifyPluginAsyncZod = async (app) => {
         });
         if (!reservation) {
           return { error: { code: 404, message: 'Reserva no encontrada.' } };
+        }
+        if (reservation.status === 'CANCELADA') {
+          return { error: { code: 409, message: 'No se pueden registrar pagos para una reserva cancelada.' } };
         }
 
         if (request.body.transactionId?.trim()) {
@@ -460,9 +518,9 @@ export const paymentsRoutes: FastifyPluginAsyncZod = async (app) => {
     }
   });
 
-  // UPDATE PAYMENT STATUS (Staff/Admin)
+  // UPDATE PAYMENT STATUS (Admin only)
   app.put('/:id/status', {
-    preHandler: [requireRole(STAFF_ROLES)],
+    preHandler: [requireRole(ADMIN_ROLES)],
     schema: {
       tags: ['Payments'],
       summary: 'Update payment status and sync reservation balance',
@@ -485,8 +543,12 @@ export const paymentsRoutes: FastifyPluginAsyncZod = async (app) => {
         if (!payment) return null;
 
         const prevStatus = payment.status;
-        if (request.body.status === 'REEMBOLSADO' && prevStatus !== 'APROBADO') {
-          return { invalidTransition: true };
+        if (request.body.status === prevStatus) {
+          return { payment, prevStatus, reservationCode: null };
+        }
+        const allowed = ALLOWED_PAYMENT_TRANSITIONS[prevStatus] || [];
+        if (!allowed.includes(request.body.status)) {
+          return { invalidTransition: true, prevStatus };
         }
         payment.status = request.body.status;
         await payment.save({ transaction: t });
@@ -511,7 +573,9 @@ export const paymentsRoutes: FastifyPluginAsyncZod = async (app) => {
         return reply.code(404).send({ error: 'Payment not found' });
       }
       if ('invalidTransition' in updated && updated.invalidTransition) {
-        return reply.code(409).send({ error: 'Solo se pueden reembolsar pagos aprobados.' });
+        return reply.code(409).send({
+          error: `Transición de pago inválida desde ${updated.prevStatus} hacia ${request.body.status}.`,
+        });
       }
       if (!updated.payment) {
         return reply.code(404).send({ error: 'Payment not found' });

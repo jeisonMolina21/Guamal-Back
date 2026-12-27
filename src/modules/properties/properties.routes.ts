@@ -5,7 +5,7 @@ import { Reservation } from '../../database/models/Reservation';
 import { AvailabilityBlock } from '../../database/models/AvailabilityBlock';
 import { Op } from 'sequelize';
 import { addDaysIso, isValidIsoDate, parseAssignedPropertyIds, todayInBogota } from '../../utils/dates';
-import { ADMIN_ROLES, isActiveStaffRequest, requireRole } from '../../middleware/auth';
+import { ADMIN_ROLES, isActiveStaffRequest, isActiveUserRequest, requireRole } from '../../middleware/auth';
 
 export const propertiesRoutes: FastifyPluginAsyncZod = async (app) => {
   app.get('/', {
@@ -24,13 +24,15 @@ export const propertiesRoutes: FastifyPluginAsyncZod = async (app) => {
       const { guests, checkIn, checkOut, all } = request.query;
 
       if (all === 'true') {
-        const isStaff = await isActiveStaffRequest(request);
-        if (!isStaff) {
+        const isUser = await isActiveUserRequest(request);
+        if (!isUser) {
           return reply.code(401).send({ error: 'No autorizado para listar propiedades inactivas.' });
         }
-        if (request.user?.role !== 'SUPERADMIN' && request.user?.role !== 'ADMINISTRADOR') {
-          return reply.code(403).send({ error: 'Acceso denegado: solo administradores.' });
+        const isStaff = await isActiveStaffRequest(request);
+        if (!isStaff) {
+          return reply.code(403).send({ error: 'Acceso denegado: solo personal autorizado.' });
         }
+        // Read-only listing allowed for all STAFF_ROLES so RECEPCIONISTA calendar/reservations display all cabins
         return await Property.findAll({ order: [['capacity', 'ASC']] });
       }
 
@@ -247,6 +249,9 @@ export const propertiesRoutes: FastifyPluginAsyncZod = async (app) => {
     try {
       const property = await Property.findByPk(request.params.id);
       if (!property) {
+        return reply.code(404).send({ error: 'Property not found' });
+      }
+      if (property.status !== 'ACTIVA' && !(await isActiveStaffRequest(request))) {
         return reply.code(404).send({ error: 'Property not found' });
       }
       return property;
