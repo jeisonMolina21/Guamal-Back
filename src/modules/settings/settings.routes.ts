@@ -14,6 +14,7 @@ export const settingsRoutes: FastifyPluginAsyncZod = async (app) => {
       const settings = await SystemSetting.findAll();
       const dict: Record<string, string> = {};
       settings.forEach((s) => {
+        if (s.key.startsWith('wompi_')) return;
         const isPub = (s as any).isPublic;
         if (isPub === true || isPub === 1 || isPub === '1' || isPub === 'true') {
           dict[s.key] = s.value;
@@ -34,7 +35,9 @@ export const settingsRoutes: FastifyPluginAsyncZod = async (app) => {
     },
   }, async (request, reply) => {
     try {
-      return await SystemSetting.findAll({ order: [['category', 'ASC']] });
+      const rows = await SystemSetting.findAll({ order: [['category', 'ASC']] });
+      // Never expose Wompi encrypted keys through the generic settings endpoint
+      return rows.filter((r) => !r.key.startsWith('wompi_'));
     } catch (error) {
       request.log.error(error);
       return reply.code(500).send({ error: 'Failed to fetch settings' });
@@ -52,6 +55,11 @@ export const settingsRoutes: FastifyPluginAsyncZod = async (app) => {
   }, async (request, reply) => {
     try {
       const { key } = request.params;
+      if (key.startsWith('wompi_')) {
+        return reply.code(403).send({
+          error: 'La pasarela Wompi se administra exclusivamente desde /api/payments/admin/config (Superadmin).',
+        });
+      }
       const value = request.body.value.trim();
 
       if (key === 'min_deposit_percentage') {

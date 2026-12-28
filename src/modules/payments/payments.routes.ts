@@ -12,13 +12,16 @@ import { syncReservationAndGuestFinancials } from '../../utils/reservationLedger
 import { logReservationEvent } from '../../utils/reservationLifecycle';
 import {
   buildWompiCheckoutPayload,
-  isWompiConfigured,
+  getEffectiveWompiConfig,
+  invalidateWompiConfigCache,
   mapWompiPaymentMethod,
   mapWompiTransactionStatus,
+  testWompiConnection,
   verifyWompiWebhookChecksum,
 } from './wompi.service';
 import { ADMIN_ROLES, isActiveStaffRequest, isActiveUserRequest, requireRole, STAFF_ROLES } from '../../middleware/auth';
 import { emitN8nEvent } from '../../utils/n8nWebhook';
+import { encryptSecret, maskSecret } from '../../utils/secrets';
 
 const ALLOWED_PAYMENT_TRANSITIONS: Record<string, string[]> = {
   PENDIENTE: ['APROBADO', 'RECHAZADO'],
@@ -42,13 +45,14 @@ export const paymentsRoutes: FastifyPluginAsyncZod = async (app) => {
       summary: 'Get active payment gateway mode and public transfer instructions',
     },
   }, async (request) => {
-    const wompiEnabled = isWompiConfigured();
+    const wompiCfg = await getEffectiveWompiConfig();
+    const wompiEnabled = wompiCfg.isActive;
     const isStaff = await isActiveStaffRequest(request);
     if (!isStaff) {
       return {
         gateway: wompiEnabled ? 'wompi' : 'manual',
-        wompiEnv: wompiEnabled ? env.WOMPI_ENV : null,
-        publicKey: wompiEnabled ? env.WOMPI_PUBLIC_KEY.trim() : null,
+        wompiEnv: wompiEnabled ? wompiCfg.wompiEnv : null,
+        publicKey: wompiEnabled ? wompiCfg.publicKey : null,
         manualTransferEnabled: !wompiEnabled,
       };
     }
@@ -60,14 +64,162 @@ export const paymentsRoutes: FastifyPluginAsyncZod = async (app) => {
 
     return {
       gateway: wompiEnabled ? 'wompi' : 'manual',
-      wompiEnv: wompiEnabled ? env.WOMPI_ENV : null,
-      publicKey: wompiEnabled ? env.WOMPI_PUBLIC_KEY.trim() : null,
+      wompiEnv: wompiEnabled ? wompiCfg.wompiEnv : null,
+      publicKey: wompiEnabled ? wompiCfg.publicKey : null,
       manualTransferEnabled: !wompiEnabled,
       bankTransfer: {
         bancolombia: map.get('payment_bancolombia') || null,
         nequiDaviplata: map.get('payment_nequi_daviplata') || null,
       },
     };
+  });
+
+  // SUPERADMIN: read masked Wompi gateway configuration + manual bank instructions
+  app.get('/admin/config', {
+    preHandler: [requireRole(['SUPERADMIN'])],
+    schema: {
+      tags: ['Payments'],
+      summary: 'Get masked Wompi gateway configuration (Superadmin only)',
+    },
+  }, async () => {
+    const cfg = await getEffectiveWompiConfig(true);
+    const bankSettings = await SystemSetting.findAll({
+      where: { key: ['payment_bancolombia', 'payment_nequi_daviplata'] },
+    });
+    const map = new Map(bankSettings.map((s) => [s.key, s.value]));
+    const webhookUrl = 'https://api-villamcj.markivo.site/api/payments/wompi/webhook';
+
+    return {
+      enabled: cfg.enabled,
+      wompiEnv: cfg.wompiEnv,
+      publicKey: cfg.publicKey,
+      hasPrivateKey: Boolean(cfg.privateKey),
+      privateKeyHint: maskSecret(cfg.privateKey),
+      hasIntegritySecret: Boolean(cfg.integritySecret),
+      integritySecretHint: maskSecret(cfg.integritySecret),
+      hasEventsSecret: Boolean(cfg.eventsSecret),
+      eventsSecretHint: maskSecret(cfg.eventsSecret),
+      isConfigured: cfg.isConfigured,
+      gatewayActive: cfg.isActive,
+      source: cfg.source,
+      webhookUrl,
+      bankTransfer: {
+        bancolombia: map.get('payment_bancolombia') || '',
+        nequiDaviplata: map.get('payment_nequi_daviplata') || '',
+      },
+    };
+  });
+
+  // SUPERADMIN: update Wompi credentials (encrypted at rest via AES-256-GCM) and bank transfer instructions
+  app.put('/admin/config', {
+    preHandler: [requireRole(['SUPERADMIN'])],
+    schema: {
+      tags: ['Payments'],
+      summary: 'Update Wompi gateway config encrypted in DB (Superadmin only)',
+      body: z.object({
+        enabled: z.boolean().optional(),
+        wompiEnv: z.enum(['sandbox', 'production']).optional(),
+        publicKey: z.string().trim().max(240).optional(),
+        privateKey: z.string().trim().max(240).optional(),
+        integritySecret: z.string().trim().max(240).optional(),
+        eventsSecret: z.string().trim().max(240).optional(),
+        clearSecrets: z.array(z.enum(['privateKey', 'integritySecret', 'eventsSecret'])).optional(),
+        bancolombia: z.string().trim().max(1000).optional(),
+        nequiDaviplata: z.string().trim().max(1000).optional(),
+      }),
+    },
+  }, async (request, reply) => {
+    try {
+      const b = request.body;
+      const upsert = async (key: string, value: string, label: string, description: string, category = 'PASARELA') => {
+        const existing = await SystemSetting.findOne({ where: { key } });
+        if (existing) {
+          existing.value = value;
+          existing.isPublic = false;
+          await existing.save();
+        } else {
+          await SystemSetting.create({ key, value, label, description, category, isPublic: false });
+        }
+      };
+
+      if (b.publicKey !== undefined && b.publicKey !== '') {
+        if (!/^pub_(test|prod)_[A-Za-z0-9]+$/.test(b.publicKey)) {
+          return reply.code(400).send({ error: 'La Public Key de Wompi debe iniciar con pub_test_ o pub_prod_.' });
+        }
+        await upsert('wompi_public_key', b.publicKey, 'Wompi Public Key', 'Llave pública de Wompi Web Checkout');
+      } else if (b.publicKey === '') {
+        await upsert('wompi_public_key', '', 'Wompi Public Key', 'Llave pública de Wompi Web Checkout');
+      }
+
+      if (b.wompiEnv !== undefined) {
+        await upsert('wompi_env', b.wompiEnv, 'Wompi Entorno', 'sandbox o production');
+      }
+      if (b.enabled !== undefined) {
+        await upsert('wompi_enabled', b.enabled ? 'true' : 'false', 'Wompi Activo', 'Activa pasarela en línea');
+      }
+
+      const secretMap: Array<[string, string | undefined, 'privateKey' | 'integritySecret' | 'eventsSecret', string]> = [
+        ['wompi_private_key', b.privateKey, 'privateKey', 'Wompi Private Key'],
+        ['wompi_integrity_secret', b.integritySecret, 'integritySecret', 'Wompi Integrity Secret'],
+        ['wompi_events_secret', b.eventsSecret, 'eventsSecret', 'Wompi Events Secret'],
+      ];
+
+      for (const [key, val, field, label] of secretMap) {
+        if (b.clearSecrets?.includes(field)) {
+          await upsert(key, '', label, 'Credencial cifrada de Wompi');
+        } else if (val && val.length > 0) {
+          await upsert(key, encryptSecret(val), label, 'Credencial cifrada de Wompi');
+        }
+      }
+
+      if (b.bancolombia !== undefined) {
+        await upsert('payment_bancolombia', b.bancolombia, 'Cuenta Bancolombia', 'Datos bancarios oficiales para consignaciones', 'PAGOS');
+      }
+      if (b.nequiDaviplata !== undefined) {
+        await upsert('payment_nequi_daviplata', b.nequiDaviplata, 'Billeteras Digitales (Nequi / Daviplata)', 'Línea autorizada para pagos móviles inmediatos', 'PAGOS');
+      }
+
+      invalidateWompiConfigCache();
+      const updated = await getEffectiveWompiConfig(true);
+
+      return {
+        success: true,
+        enabled: updated.enabled,
+        wompiEnv: updated.wompiEnv,
+        publicKey: updated.publicKey,
+        hasPrivateKey: Boolean(updated.privateKey),
+        privateKeyHint: maskSecret(updated.privateKey),
+        hasIntegritySecret: Boolean(updated.integritySecret),
+        integritySecretHint: maskSecret(updated.integritySecret),
+        hasEventsSecret: Boolean(updated.eventsSecret),
+        eventsSecretHint: maskSecret(updated.eventsSecret),
+        isConfigured: updated.isConfigured,
+        gatewayActive: updated.isActive,
+        source: updated.source,
+      };
+    } catch (err) {
+      request.log.error(err);
+      return reply.code(500).send({ error: 'No se pudo guardar la configuración de la pasarela.' });
+    }
+  });
+
+  // SUPERADMIN: verify live connectivity against Wompi merchant endpoint
+  app.post('/admin/test', {
+    preHandler: [requireRole(['SUPERADMIN'])],
+    schema: {
+      tags: ['Payments'],
+      summary: 'Test Wompi public key connectivity (Superadmin only)',
+      body: z.object({
+        wompiEnv: z.enum(['sandbox', 'production']).optional(),
+        publicKey: z.string().trim().max(240).optional(),
+      }).optional(),
+    },
+  }, async (request) => {
+    const cfg = await getEffectiveWompiConfig(true);
+    return await testWompiConnection({
+      wompiEnv: request.body?.wompiEnv || cfg.wompiEnv,
+      publicKey: request.body?.publicKey || cfg.publicKey,
+    });
   });
 
   // Create server-priced checkout session (Wompi signed redirect OR manual transfer reference)
@@ -158,7 +310,8 @@ export const paymentsRoutes: FastifyPluginAsyncZod = async (app) => {
 
         const suffix = crypto.randomBytes(3).toString('hex').toUpperCase();
         const reference = `${reservation.reservationCode}-${suffix}`;
-        const wompiEnabled = isWompiConfigured();
+        const wompiCfg = await getEffectiveWompiConfig();
+        const wompiEnabled = wompiCfg.isActive;
 
         const payment = await Payment.create(
           {
@@ -195,7 +348,7 @@ export const paymentsRoutes: FastifyPluginAsyncZod = async (app) => {
             customerName: reservation.guest?.fullName,
             customerPhone: reservation.guest?.phone,
             expirationTime,
-          });
+          }, wompiCfg);
           return {
             gateway: 'wompi',
             paymentId: payment.id,
@@ -240,14 +393,15 @@ export const paymentsRoutes: FastifyPluginAsyncZod = async (app) => {
       summary: 'Receive and verify signed Wompi webhook events',
     },
   }, async (request, reply) => {
-    if (!isWompiConfigured()) {
+    const wompiCfg = await getEffectiveWompiConfig();
+    if (!wompiCfg.isConfigured) {
       return reply.code(503).send({ error: 'Wompi gateway is not configured' });
     }
 
     const body = request.body as any;
     const headerChecksum = request.headers['x-event-checksum'] as string | undefined;
 
-    if (!verifyWompiWebhookChecksum(body, headerChecksum)) {
+    if (!verifyWompiWebhookChecksum(body, headerChecksum, wompiCfg)) {
       request.log.warn('Rejected Wompi webhook with invalid checksum');
       return reply.code(401).send({ error: 'Invalid webhook signature' });
     }

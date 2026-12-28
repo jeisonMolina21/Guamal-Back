@@ -145,6 +145,22 @@ GET    /api/payments/config
        Acceso: DUAL (PUBLICO: modo wompi|manual, publicKey y manualTransferEnabled | STAFF: incluye datos bancarios)
        Que hace: Indica si Wompi esta activo sin exponer cuentas bancarias a anonimos.
 
+GET    /api/payments/admin/config
+       Acceso: SUPERADMIN
+       Que hace: Devuelve configuracion enmascarada de Wompi (publicKey, Hints de secretos,
+                 estado activo, webhookUrl y cuentas bancarias). Nunca devuelve secretos en claro.
+
+PUT    /api/payments/admin/config
+       Acceso: SUPERADMIN
+       Body:   { enabled?, wompiEnv? ("sandbox"|"production"), publicKey?, privateKey?, integritySecret?, eventsSecret?, clearSecrets?, bancolombia?, nequiDaviplata? }
+       Que hace: Guarda llaves Wompi cifradas con AES-256-GCM en system_settings (fallback a .env)
+                 y datos bancarios, invalidando el cache en memoria de inmediato.
+
+POST   /api/payments/admin/test
+       Acceso: SUPERADMIN
+       Body:   { wompiEnv?, publicKey? }
+       Que hace: Prueba la conectividad real contra Wompi (/v1/merchants/:publicKey) sin realizar cobros.
+
 POST   /api/payments/checkout
        Acceso: DUAL (OWNER por JWT | anonimo con guestEmail coincidente | STAFF; rate limit: 20 req/min)
        Body:   { reservationId (ID o codigo VMCJ-XXXXXX), paymentOption? ("DEPOSIT"|"FULL"), guestEmail? }
